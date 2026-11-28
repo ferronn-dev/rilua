@@ -205,10 +205,13 @@ impl StringTable {
                 && s.data.len() == data.len()
                 && *s.data == *data
             {
-                // Found existing string.
-                // Resurrection of dead strings will be added with the
-                // GC collector (Phase 7). For now, all valid refs are
-                // returned as-is.
+                // After the atomic phase flips `current_white`, an unreached
+                // string carries the other white until swept. Recolor it so
+                // the sweep does not free a string that is in use again
+                // (PUC-Rio `luaS_newlstr`: `if (isdead(...)) changewhite(o)`).
+                if arena.color(r) == Some(current_white.other_white()) {
+                    arena.set_color(r, current_white);
+                }
                 return r;
             }
         }
@@ -329,6 +332,40 @@ impl Default for StringTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- dead string resurrection tests --
+
+    #[test]
+    fn reinterning_a_dead_string_survives_the_sweep() {
+        // Allocated under White0; the atomic phase then flips current white
+        // to White1, so the unreached string carries the dead (other) white.
+        let mut arena = Arena::new();
+        let mut table = StringTable::new();
+        let dead = table.intern(b"reused", &mut arena, Color::White0);
+
+        let revived = table.intern(b"reused", &mut arena, Color::White1);
+        assert_eq!(revived, dead);
+        assert_eq!(arena.color(revived), Some(Color::White1));
+
+        let (freed, _, done) = arena.sweep_partial(Color::White0, Color::White1, 0, 64);
+        assert!(done);
+        assert_eq!(freed, 0, "a re-interned string must not be swept");
+        assert_eq!(
+            arena.get(revived).map(LuaString::data),
+            Some(&b"reused"[..])
+        );
+    }
+
+    #[test]
+    fn unreferenced_dead_string_is_still_swept() {
+        let mut arena = Arena::new();
+        let mut table = StringTable::new();
+        let dead = table.intern(b"garbage", &mut arena, Color::White0);
+
+        let (freed, _, _) = arena.sweep_partial(Color::White0, Color::White1, 0, 64);
+        assert_eq!(freed, 1);
+        assert!(arena.get(dead).is_none());
+    }
 
     // -- lua_hash tests --
 
