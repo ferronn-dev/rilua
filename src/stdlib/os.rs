@@ -29,7 +29,7 @@ fn runtime_error(msg: String) -> LuaError {
 
 /// The C-string view of a Lua string: everything before the first NUL.
 /// `loslib.c` passes arguments to C functions that stop there.
-fn c_str(bytes: &[u8]) -> &[u8] {
+pub(crate) fn c_str(bytes: &[u8]) -> &[u8] {
     bytes
         .iter()
         .position(|&b| b == 0)

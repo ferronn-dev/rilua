@@ -2,12 +2,17 @@
 //!
 //! Reference: `liolib.c` in PUC-Rio Lua 5.1.1.
 
+// Native functions share one signature, fallible or not.
+#![allow(clippy::unnecessary_wraps)]
+
+use super::os::{c_str, strerror};
 use crate::error::{LuaError, LuaResult, RuntimeError};
-use crate::vm::closure::{Closure, RustClosure};
+use crate::scope::{LuaStr, Rets, Scope, Table as TableRef, Userdata, Value, lua_integer};
+use crate::vm::closure::Closure;
 use crate::vm::gc::arena::GcRef;
 use crate::vm::state::LuaState;
 use crate::vm::table::Table;
-use crate::vm::value::{Userdata, Val};
+use crate::vm::value::{Userdata as UserdataObj, Val};
 
 use crate::platform::{
     self, LibcFile, c_fprintf_number, c_fscanf_number, c_pclose, c_popen, c_stderr, c_stdin,
@@ -63,473 +68,333 @@ struct IoFile {
 unsafe impl Send for IoFile {}
 
 // ---------------------------------------------------------------------------
-// Argument helpers (same pattern as other stdlib modules)
+// ---------------------------------------------------------------------------
+// Helpers
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn nargs(state: &LuaState) -> usize {
-    state.top.saturating_sub(state.base)
-}
+type Ret<'s> = LuaResult<Rets<'s>>;
 
-#[inline]
-fn arg(state: &LuaState, n: usize) -> Val {
-    let idx = state.base + n;
-    if idx < state.top {
-        state.stack_get(idx)
-    } else {
-        Val::Nil
-    }
-}
+/// `LUA_MINSTACK`: free slots `luaL_checkstack` guarantees beyond a request.
+const LUA_MINSTACK: usize = 20;
 
-fn bad_argument(name: &str, n: usize, msg: &str) -> LuaError {
+fn runtime_error(msg: &str) -> LuaError {
     LuaError::Runtime(RuntimeError {
-        message: format!("bad argument #{n} to '{name}' ({msg})"),
+        message: msg.to_string(),
         level: 0,
         traceback: vec![],
     })
 }
 
-fn runtime_error(msg: String) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: msg,
-        level: 0,
-        traceback: vec![],
-    })
+fn closed_file_error() -> LuaError {
+    runtime_error("attempt to use a closed file")
 }
 
-fn check_string(state: &LuaState, name: &str, n: usize) -> LuaResult<Vec<u8>> {
-    let val = arg(state, n);
-    match val {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| s.data().to_vec())
-            .ok_or_else(|| bad_argument(name, n + 1, "string expected")),
-        Val::Num(_) => Ok(format!("{val}").into_bytes()),
-        _ => Err(bad_argument(name, n + 1, "string expected")),
-    }
+/// NUL-terminated copy of the C-string view of `bytes`.
+fn c_string(bytes: &[u8]) -> Vec<u8> {
+    let mut v = c_str(bytes).to_vec();
+    v.push(0);
+    v
 }
 
-fn opt_string(state: &LuaState, name: &str, n: usize) -> LuaResult<Option<Vec<u8>>> {
-    if nargs(state) <= n || matches!(arg(state, n), Val::Nil) {
-        Ok(None)
-    } else {
-        check_string(state, name, n).map(Some)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Return helpers
-// ---------------------------------------------------------------------------
-
-/// Pushes result in PUC-Rio `pushresult` style: true on success,
-/// nil + error message + errno on failure.
-///
-/// Uses `std::io::Error::last_os_error()` instead of raw errno/strerror FFI.
-#[allow(clippy::unnecessary_wraps)]
-fn pushresult(state: &mut LuaState, ok: bool, filename: Option<&str>) -> LuaResult<u32> {
-    if ok {
-        state.push(Val::Bool(true));
-        return Ok(1);
-    }
-    let os_err = std::io::Error::last_os_error();
-    let en = os_err.raw_os_error().unwrap_or(0);
-    let msg = os_err.to_string();
-    state.push(Val::Nil);
-    let full_msg = if let Some(fname) = filename {
-        format!("{fname}: {msg}")
-    } else {
-        msg
+/// The `FILE*` inside a file handle value (null when closed).
+fn file_ptr(cx: &mut Scope<'_>, v: Val) -> *mut LibcFile {
+    let Val::Userdata(r) = v else {
+        return std::ptr::null_mut();
     };
-    let msg_val = Val::Str(state.gc.intern_string(full_msg.as_bytes()));
-    state.push(msg_val);
-    state.push(Val::Num(f64::from(en)));
-    Ok(3)
+    cx.state()
+        .gc
+        .userdata
+        .get(r)
+        .and_then(UserdataObj::downcast_ref::<IoFile>)
+        .map_or(std::ptr::null_mut(), |f| f.file)
+}
+
+/// Stores an opened `FILE*` in a fresh handle.
+fn set_file(cx: &mut Scope<'_>, ud: Userdata<'_>, fp: *mut LibcFile, is_pipe: bool) {
+    if let Some(f) = ud.borrow_mut::<IoFile>(cx) {
+        f.file = fp;
+        f.is_pipe = is_pipe;
+    }
+}
+
+/// Whether `v` is a userdata with the `FILE*` metatable.
+fn is_file(cx: &mut Scope<'_>, v: Option<Val>) -> bool {
+    let Some(Val::Userdata(r)) = v else {
+        return false;
+    };
+    let state = cx.state();
+    let actual = state.gc.userdata.get(r).and_then(UserdataObj::metatable);
+    actual.is_some() && actual == super::get_registry_metatable(state, FILE_HANDLE)
+}
+
+/// `topfile`: argument `n` as a file handle, open or closed
+/// (`luaL_checkudata`).
+fn topfile<'s>(cx: &mut Scope<'s>, n: usize) -> LuaResult<Userdata<'s>> {
+    let v = cx.arg_raw(n);
+    if is_file(cx, v) {
+        cx.arg(n)
+    } else {
+        Err(cx.state().type_error(n, FILE_HANDLE))
+    }
+}
+
+/// `tofile`: argument 1 as an open file.
+fn tofile<'s>(cx: &mut Scope<'s>) -> LuaResult<(Userdata<'s>, *mut LibcFile)> {
+    let ud = topfile(cx, 1)?;
+    let fp = file_ptr(cx, ud.to_val());
+    if fp.is_null() {
+        return Err(closed_file_error());
+    }
+    Ok((ud, fp))
+}
+
+/// The handle in a default-file slot of the registry (the
+/// `LUA_ENVIRONINDEX` slots of `liolib.c`). The registry keeps it alive.
+fn default_file(cx: &mut Scope<'_>, key: &str) -> LuaResult<Val> {
+    cx.registry().raw_get(cx, key)
+}
+
+/// `getiofile`: the default input or output, which must be open.
+fn getiofile(cx: &mut Scope<'_>, key: &str) -> LuaResult<*mut LibcFile> {
+    let v = default_file(cx, key)?;
+    let fp = file_ptr(cx, v);
+    if fp.is_null() {
+        let which = if key == IO_INPUT_KEY {
+            "input"
+        } else {
+            "output"
+        };
+        return Err(runtime_error(&format!("standard {which} file is closed")));
+    }
+    Ok(fp)
+}
+
+/// The `nil, message, errno` triple of `pushresult`.
+fn push_error<'s>(cx: &mut Scope<'s>, err: &std::io::Error, filename: Option<&[u8]>) -> Rets<'s> {
+    let mut msg = Vec::new();
+    if let Some(name) = filename {
+        msg.extend_from_slice(c_str(name));
+        msg.extend_from_slice(b": ");
+    }
+    msg.extend_from_slice(strerror(err).as_bytes());
+    cx.ret((Option::<bool>::None, msg, err.raw_os_error().unwrap_or(0)))
+}
+
+/// `pushresult`: `true`, or `nil, "[<name>: ]<strerror>", errno`.
+fn pushresult<'s>(cx: &mut Scope<'s>, ok: bool, filename: Option<&[u8]>) -> Ret<'s> {
+    if ok {
+        return Ok(cx.ret(true));
+    }
+    let err = std::io::Error::last_os_error();
+    Ok(push_error(cx, &err, filename))
+}
+
+/// `fileerror`: `bad argument #n to 'f' (<name>: <strerror>)`.
+fn fileerror(cx: &mut Scope<'_>, n: usize, name: &[u8], err: &std::io::Error) -> LuaError {
+    let msg = format!(
+        "{}: {}",
+        String::from_utf8_lossy(c_str(name)),
+        strerror(err)
+    );
+    cx.state().arg_error(n, &msg)
+}
+
+/// `luaL_checkoption`: the index of argument `n` in `names`, or of `def`
+/// when the argument is absent and a default is given.
+fn check_option(
+    cx: &mut Scope<'_>,
+    n: usize,
+    def: Option<&str>,
+    names: &[&str],
+) -> LuaResult<usize> {
+    let name = match def {
+        Some(d) => match cx.arg::<Option<LuaStr<'_>>>(n)? {
+            Some(s) => s.as_bytes(cx).to_vec(),
+            None => d.as_bytes().to_vec(),
+        },
+        None => cx.arg::<LuaStr<'_>>(n)?.as_bytes(cx).to_vec(),
+    };
+    let name = c_str(&name);
+    names
+        .iter()
+        .position(|o| o.as_bytes() == name)
+        .ok_or_else(|| {
+            let msg = format!("invalid option '{}'", String::from_utf8_lossy(name));
+            cx.state().arg_error(n, &msg)
+        })
 }
 
 // ---------------------------------------------------------------------------
-// File handle creation and validation
+// File handle creation and closing
 // ---------------------------------------------------------------------------
 
-/// Creates a new file userdata with the FILE* metatable. The FILE* is
-/// initially null (closed). Caller must set `io_file.file` after opening.
-///
-/// Matches PUC-Rio's `newfile` in `liolib.c`.
-fn newfile(state: &mut LuaState) -> LuaResult<(GcRef<Userdata>, Val)> {
-    let io_file = IoFile {
+/// `newfile`: a closed handle with the `FILE*` metatable, created before
+/// the file is opened so an allocation failure cannot leak an open file.
+fn newfile<'s>(cx: &mut Scope<'s>) -> LuaResult<Userdata<'s>> {
+    let ud = cx.create_userdata(IoFile {
         file: std::ptr::null_mut(),
         is_pipe: false,
         is_std_handle: false,
-    };
-    let mt = super::new_metatable(state, FILE_HANDLE)?;
-    let ud = Userdata::with_metatable(Box::new(io_file), mt);
-    let ud_ref = state.gc.alloc_userdata(ud);
-    let val = Val::Userdata(ud_ref);
-    Ok((ud_ref, val))
+    });
+    let mt: Option<TableRef<'_>> = cx.registry().raw_get(cx, FILE_HANDLE)?;
+    ud.set_metatable(cx, mt)?;
+    Ok(ud)
 }
 
-/// Validates that argument at position `arg_n` (0-based) is a file userdata
-/// and returns the `GcRef<Userdata>`. Does NOT check if the file is open.
-///
-/// Matches PUC-Rio's `topfile` macro in `liolib.c`.
-fn topfile(state: &mut LuaState, arg_n: usize) -> LuaResult<GcRef<Userdata>> {
-    super::check_userdata(state, arg_n, FILE_HANDLE)
-}
-
-/// Validates that arg 0 is an open file and returns the raw `FILE*` pointer.
-///
-/// Matches PUC-Rio's `tofile` in `liolib.c`.
+/// `fopen` into a fresh handle. Errors carry `errno`.
 #[allow(unsafe_code)]
-fn tofile(state: &mut LuaState, arg_n: usize) -> LuaResult<*mut LibcFile> {
-    let ud_ref = topfile(state, arg_n)?;
-    let ud = state
-        .gc
-        .userdata
-        .get(ud_ref)
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    let io_file = ud
-        .downcast_ref::<IoFile>()
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    if io_file.file.is_null() {
-        return Err(runtime_error("attempt to use a closed file".into()));
-    }
-    Ok(io_file.file)
-}
-
-/// Gets the default input or output file userdata from the registry.
-fn getiofile(state: &mut LuaState, key: &str) -> LuaResult<GcRef<Userdata>> {
-    let key_ref = state.gc.intern_string(key.as_bytes());
-    let registry = state
-        .gc
-        .tables
-        .get(state.registry)
-        .ok_or_else(|| runtime_error("registry not found".into()))?;
-    let val = registry.get_str(key_ref, &state.gc.string_arena);
-    match val {
-        Val::Userdata(r) => Ok(r),
-        _ => Err(runtime_error(format!(
-            "standard {} file is closed",
-            if key == IO_INPUT_KEY {
-                "input"
-            } else {
-                "output"
-            }
-        ))),
-    }
-}
-
-/// Gets the FILE* from the default input or output file handle.
-#[allow(unsafe_code)]
-fn getiofile_ptr(state: &mut LuaState, key: &str) -> LuaResult<*mut LibcFile> {
-    let ud_ref = getiofile(state, key)?;
-    let ud = state
-        .gc
-        .userdata
-        .get(ud_ref)
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    let io_file = ud
-        .downcast_ref::<IoFile>()
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    if io_file.file.is_null() {
-        return Err(runtime_error(format!(
-            "standard {} file is closed",
-            if key == IO_INPUT_KEY {
-                "input"
-            } else {
-                "output"
-            }
-        )));
-    }
-    Ok(io_file.file)
-}
-
-/// Stores a file userdata as the default input or output in the registry.
-fn setiofile(state: &mut LuaState, key: &str, val: Val) -> LuaResult<()> {
-    let key_ref = state.gc.intern_string(key.as_bytes());
-    let registry = state.registry;
-    let reg = state
-        .gc
-        .tables
-        .get_mut(registry)
-        .ok_or_else(|| runtime_error("registry not found".into()))?;
-    reg.raw_set(Val::Str(key_ref), val, &state.gc.string_arena)?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Close dispatch
-// ---------------------------------------------------------------------------
-
-/// Closes a file handle, dispatching between `fclose` and `pclose`.
-/// Sets the FILE* to null after closing.
-///
-/// Matches PUC-Rio's `aux_close` in `liolib.c`.
-#[allow(unsafe_code)]
-fn aux_close(state: &mut LuaState, ud_ref: GcRef<Userdata>) -> LuaResult<u32> {
-    let ud = state
-        .gc
-        .userdata
-        .get_mut(ud_ref)
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    let io_file = ud
-        .downcast_mut::<IoFile>()
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    let fp = io_file.file;
+fn open_file<'s>(
+    cx: &mut Scope<'s>,
+    name: &[u8],
+    mode: &[u8],
+) -> LuaResult<Result<Userdata<'s>, std::io::Error>> {
+    let ud = newfile(cx)?;
+    let (name, mode) = (c_string(name), c_string(mode));
+    let fp = unsafe { fopen(name.as_ptr(), mode.as_ptr()) };
     if fp.is_null() {
-        return Err(runtime_error("attempt to use a closed file".into()));
+        return Ok(Err(std::io::Error::last_os_error()));
     }
-    io_file.file = std::ptr::null_mut();
-    if io_file.is_pipe {
-        let ok = c_pclose(fp) == 0;
-        pushresult(state, ok, None)
-    } else {
-        let ok = unsafe { fclose(fp) } == 0;
-        pushresult(state, ok, None)
-    }
+    set_file(cx, ud, fp, false);
+    Ok(Ok(ud))
 }
 
-// ---------------------------------------------------------------------------
-// io.type(obj)
-// ---------------------------------------------------------------------------
-
-/// `io.type(obj)` -- Returns "file", "closed file", or nil.
-///
-/// Matches PUC-Rio's `io_type` in `liolib.c`.
-pub fn io_type(state: &mut LuaState) -> LuaResult<u32> {
-    if nargs(state) == 0 {
-        return Err(bad_argument("type", 1, "value expected"));
-    }
-    let val = arg(state, 0);
-    let Val::Userdata(ud_ref) = val else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-
-    // Check if the userdata has the FILE* metatable.
-    let expected_mt = super::get_registry_metatable(state, FILE_HANDLE);
-    let actual_mt = state.gc.userdata.get(ud_ref).and_then(Userdata::metatable);
-
-    match (expected_mt, actual_mt) {
-        (Some(expected), Some(actual)) if expected == actual => {
-            // It's a file handle -- check if open or closed.
-            let is_open = state
-                .gc
-                .userdata
-                .get(ud_ref)
-                .and_then(|ud| ud.downcast_ref::<IoFile>())
-                .is_some_and(|io| !io.file.is_null());
-            if is_open {
-                let s = state.gc.intern_string(b"file");
-                state.push(Val::Str(s));
-            } else {
-                let s = state.gc.intern_string(b"closed file");
-                state.push(Val::Str(s));
-            }
-        }
-        _ => {
-            state.push(Val::Nil);
-        }
-    }
-    Ok(1)
-}
-
-// ---------------------------------------------------------------------------
-// io.open(filename [, mode])
-// ---------------------------------------------------------------------------
-
-/// `io.open(filename [, mode])` -- Opens a file.
-///
-/// Returns file handle on success, or nil + error message on failure.
-/// Matches PUC-Rio's `io_open` in `liolib.c`.
+/// `aux_close`: `pclose` for pipes, `fclose` otherwise.
 #[allow(unsafe_code)]
-pub fn io_open(state: &mut LuaState) -> LuaResult<u32> {
-    let filename = check_string(state, "open", 0)?;
-    let mode = opt_string(state, "open", 1)?.unwrap_or_else(|| b"r".to_vec());
+fn aux_close<'s>(cx: &mut Scope<'s>, ud: Userdata<'_>) -> Ret<'s> {
+    let Some(f) = ud.borrow_mut::<IoFile>(cx) else {
+        return Err(runtime_error("invalid file handle"));
+    };
+    let (fp, is_pipe) = (f.file, f.is_pipe);
+    f.file = std::ptr::null_mut();
+    let ok = if is_pipe {
+        c_pclose(fp) != -1
+    } else {
+        unsafe { fclose(fp) == 0 }
+    };
+    pushresult(cx, ok, None)
+}
 
-    // Create file handle (initially closed).
-    let (ud_ref, ud_val) = newfile(state)?;
+// ---------------------------------------------------------------------------
+// io.type, io.open, io.close, __gc, __tostring
+// ---------------------------------------------------------------------------
 
-    // NUL-terminate for C.
-    let mut fname_c = filename.clone();
-    fname_c.push(0);
-    let mut mode_c = mode;
-    mode_c.push(0);
+/// `io.type(obj)`: `"file"`, `"closed file"` or nil.
+pub(crate) fn io_type<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let v: Value<'_> = cx.arg(1)?;
+    let v = v.to_val();
+    if !is_file(cx, Some(v)) {
+        return Ok(cx.ret(Option::<bool>::None));
+    }
+    if file_ptr(cx, v).is_null() {
+        Ok(cx.ret("closed file"))
+    } else {
+        Ok(cx.ret("file"))
+    }
+}
 
-    let fp = unsafe { fopen(fname_c.as_ptr(), mode_c.as_ptr()) };
+/// `io.open(filename [, mode])`
+pub(crate) fn io_open<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let (filename, mode): (LuaStr<'s>, Option<LuaStr<'s>>) = cx.args()?;
+    let name = filename.as_bytes(cx).to_vec();
+    let mode = mode.map_or_else(|| b"r".to_vec(), |m| m.as_bytes(cx).to_vec());
+    match open_file(cx, &name, &mode)? {
+        Ok(ud) => Ok(cx.ret(ud)),
+        Err(e) => Ok(push_error(cx, &e, Some(&name))),
+    }
+}
+
+/// `io.close([file])` / `file:close()`. Only an absent argument means
+/// the default output: `io.close(nil)` is a type error in 5.1.1.
+pub(crate) fn io_close<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    if cx.nargs() == 0 {
+        let v = default_file(cx, IO_OUTPUT_KEY)?;
+        if file_ptr(cx, v).is_null() {
+            return Err(closed_file_error());
+        }
+        let ud: Userdata<'_> = cx.adopt(v).to(cx)?;
+        return aux_close(cx, ud);
+    }
+    let (ud, _) = tofile(cx)?;
+    aux_close(cx, ud)
+}
+
+/// `__gc`: closes the file unless it is closed or a standard handle.
+pub(crate) fn io_gc<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let ud = topfile(cx, 1)?;
+    let close = ud
+        .borrow::<IoFile>(cx)
+        .is_some_and(|f| !f.file.is_null() && !f.is_std_handle);
+    if close {
+        aux_close(cx, ud)?;
+    }
+    Ok(Rets::none())
+}
+
+/// `__tostring`: `"file (0x...)"` or `"file (closed)"`.
+pub(crate) fn io_tostring<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let ud = topfile(cx, 1)?;
+    let fp = file_ptr(cx, ud.to_val());
     if fp.is_null() {
-        let fname_str = String::from_utf8_lossy(&filename);
-        return pushresult(state, false, Some(&fname_str));
-    }
-
-    // Set the FILE* on the userdata.
-    let ud = state
-        .gc
-        .userdata
-        .get_mut(ud_ref)
-        .ok_or_else(|| runtime_error("file handle lost".into()))?;
-    let io_file = ud
-        .downcast_mut::<IoFile>()
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    io_file.file = fp;
-
-    state.push(ud_val);
-    Ok(1)
-}
-
-// ---------------------------------------------------------------------------
-// io.close([file]) / file:close()
-// ---------------------------------------------------------------------------
-
-/// `io.close([file])` -- Closes a file, or the default output.
-///
-/// Matches PUC-Rio's `io_close` in `liolib.c`.
-pub fn io_close(state: &mut LuaState) -> LuaResult<u32> {
-    if nargs(state) == 0 || matches!(arg(state, 0), Val::Nil) {
-        // Close default output.
-        let ud_ref = getiofile(state, IO_OUTPUT_KEY)?;
-        return aux_close(state, ud_ref);
-    }
-    let ud_ref = topfile(state, 0)?;
-    aux_close(state, ud_ref)
-}
-
-// ---------------------------------------------------------------------------
-// __gc metamethod
-// ---------------------------------------------------------------------------
-
-/// `__gc` metamethod for file handles.
-///
-/// Closes the file unless it's a standard handle or already closed.
-/// Matches PUC-Rio's `io_gc` in `liolib.c`.
-#[allow(unsafe_code)]
-pub fn io_gc(state: &mut LuaState) -> LuaResult<u32> {
-    let ud_ref = topfile(state, 0)?;
-    let ud = state
-        .gc
-        .userdata
-        .get(ud_ref)
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    let io_file = ud
-        .downcast_ref::<IoFile>()
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    if !io_file.file.is_null() && !io_file.is_std_handle {
-        // Close the file, ignoring errors.
-        let _ = aux_close(state, ud_ref);
-    }
-    Ok(0)
-}
-
-// ---------------------------------------------------------------------------
-// __tostring metamethod
-// ---------------------------------------------------------------------------
-
-/// `__tostring` metamethod for file handles.
-///
-/// Returns `"file (0xADDR)"` or `"file (closed)"`.
-/// Matches PUC-Rio's `io_tostring` in `liolib.c`.
-pub fn io_tostring(state: &mut LuaState) -> LuaResult<u32> {
-    let ud_ref = topfile(state, 0)?;
-    let ud = state
-        .gc
-        .userdata
-        .get(ud_ref)
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    let io_file = ud
-        .downcast_ref::<IoFile>()
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    let s = if io_file.file.is_null() {
-        "file (closed)".to_string()
+        Ok(cx.ret("file (closed)"))
     } else {
-        format!("file ({:p})", io_file.file)
-    };
-    let val = Val::Str(state.gc.intern_string(s.as_bytes()));
-    state.push(val);
-    Ok(1)
+        Ok(cx.ret(format!("file ({fp:p})")))
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Write operations
+// Write and flush
 // ---------------------------------------------------------------------------
 
-/// Generic write function. Writes all arguments starting at `first_arg`
-/// to the given FILE* pointer.
-///
-/// Matches PUC-Rio's `g_write` in `liolib.c`.
+/// `g_write`: writes arguments `first..` to `fp`. Once a write fails the
+/// rest are only type-checked, as C's `status && ...` does.
 #[allow(unsafe_code)]
-fn g_write(state: &mut LuaState, fp: *mut LibcFile, first_arg: usize) -> LuaResult<u32> {
-    let n = nargs(state);
+fn g_write<'s>(cx: &mut Scope<'s>, fp: *mut LibcFile, first: usize) -> Ret<'s> {
     let mut status = true;
-    for i in first_arg..n {
-        let val = arg(state, i);
-        match val {
-            Val::Num(d) => {
-                // fprintf(f, LUA_NUMBER_FMT, d) where LUA_NUMBER_FMT is "%.14g"
-                let ok = c_fprintf_number(fp, d) > 0;
-                status = status && ok;
-            }
-            Val::Str(r) => {
-                let data = state
-                    .gc
-                    .string_arena
-                    .get(r)
-                    .map_or(&b""[..], crate::vm::string::LuaString::data);
-                let len = data.len();
-                let written = unsafe { fwrite(data.as_ptr(), 1, len, fp) };
-                status = status && (written == len);
-            }
-            _ => {
-                return Err(bad_argument(
-                    "write",
-                    i - first_arg + 1,
-                    "string or number expected",
-                ));
-            }
+    for i in first..=cx.nargs() {
+        if let Some(Val::Num(d)) = cx.arg_raw(i) {
+            status = status && c_fprintf_number(fp, d) > 0;
+        } else {
+            let s: LuaStr<'_> = cx.arg(i)?;
+            let data = s.as_bytes(cx);
+            status = status && unsafe { fwrite(data.as_ptr(), 1, data.len(), fp) } == data.len();
         }
     }
-    pushresult(state, status, None)
+    pushresult(cx, status, None)
 }
 
-/// `io.write(...)` -- Writes to the default output file.
-pub fn io_write(state: &mut LuaState) -> LuaResult<u32> {
-    let fp = getiofile_ptr(state, IO_OUTPUT_KEY)?;
-    g_write(state, fp, 0)
+/// `io.write(...)`
+pub(crate) fn io_write<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let fp = getiofile(cx, IO_OUTPUT_KEY)?;
+    g_write(cx, fp, 1)
 }
 
-/// `file:write(...)` -- Writes to the file handle.
-pub fn f_write(state: &mut LuaState) -> LuaResult<u32> {
-    let fp = tofile(state, 0)?;
-    g_write(state, fp, 1)
+/// `file:write(...)`
+pub(crate) fn f_write<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let (_, fp) = tofile(cx)?;
+    g_write(cx, fp, 2)
 }
 
-// ---------------------------------------------------------------------------
-// Flush operations
-// ---------------------------------------------------------------------------
-
-/// `io.flush()` -- Flushes the default output file.
+/// `io.flush()`
 #[allow(unsafe_code)]
-pub fn io_flush(state: &mut LuaState) -> LuaResult<u32> {
-    let fp = getiofile_ptr(state, IO_OUTPUT_KEY)?;
+pub(crate) fn io_flush<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let fp = getiofile(cx, IO_OUTPUT_KEY)?;
     let ok = unsafe { fflush(fp) } == 0;
-    pushresult(state, ok, None)
+    pushresult(cx, ok, None)
 }
 
-/// `file:flush()` -- Flushes the file handle.
+/// `file:flush()`
 #[allow(unsafe_code)]
-pub fn f_flush(state: &mut LuaState) -> LuaResult<u32> {
-    let fp = tofile(state, 0)?;
+pub(crate) fn f_flush<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let (_, fp) = tofile(cx)?;
     let ok = unsafe { fflush(fp) } == 0;
-    pushresult(state, ok, None)
+    pushresult(cx, ok, None)
 }
 
 // ---------------------------------------------------------------------------
-// Read operations
+// Read
 // ---------------------------------------------------------------------------
 
-/// Reads a number from the file using `fscanf(f, "%lf", &d)`.
-///
-/// Returns `true` on success (pushes number), `false` on failure (pushes nothing).
-/// Matches PUC-Rio's `read_number` in `liolib.c`.
+/// `read_number`: `fscanf(f, "%lf")`. Pushes the number on success.
 fn read_number(state: &mut LuaState, fp: *mut LibcFile) -> bool {
     if let Some(d) = c_fscanf_number(fp) {
         state.push(Val::Num(d));
@@ -539,76 +404,55 @@ fn read_number(state: &mut LuaState, fp: *mut LibcFile) -> bool {
     }
 }
 
-/// Reads a line from the file, stripping the trailing `\n`.
-///
-/// Returns `true` if something was read (pushes string), `false` at pure EOF.
-/// Matches PUC-Rio's `read_line` in `liolib.c`.
+/// `read_line`: pushes the next line without its `\n`. Reads
+/// `LUAL_BUFFERSIZE` chunks with `fgets`, and like C keeps only the part
+/// of each chunk before an embedded NUL. False at end of file.
 #[allow(unsafe_code)]
 fn read_line(state: &mut LuaState, fp: *mut LibcFile) -> bool {
     let mut result = Vec::new();
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; LUAL_BUFFERSIZE];
     loop {
-        let p = unsafe {
-            fgets(
-                buf.as_mut_ptr(),
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                {
-                    buf.len() as i32
-                },
-                fp,
-            )
-        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let p = unsafe { fgets(buf.as_mut_ptr(), LUAL_BUFFERSIZE as i32, fp) };
         if p.is_null() {
-            // EOF or error.
-            if result.is_empty() {
-                return false;
-            }
+            let read = !result.is_empty();
             let s = state.gc.intern_string(&result);
             state.push(Val::Str(s));
-            return true;
+            return read;
         }
         let len = unsafe { strlen(buf.as_ptr()) };
         if len > 0 && buf[len - 1] == b'\n' {
-            // Got end-of-line: add everything except the \n.
             result.extend_from_slice(&buf[..len - 1]);
             let s = state.gc.intern_string(&result);
             state.push(Val::Str(s));
             return true;
         }
-        // No newline yet -- line is longer than buffer.
         result.extend_from_slice(&buf[..len]);
     }
 }
 
-/// Reads exactly `n` bytes from the file.
-///
-/// Returns `true` if all bytes were read (or at least some for partial),
-/// `false` if nothing was read.
-/// Matches PUC-Rio's `read_chars` in `liolib.c`.
+/// `read_chars`: pushes up to `n` bytes. True if all were read or any
+/// were.
 #[allow(unsafe_code)]
 fn read_chars(state: &mut LuaState, fp: *mut LibcFile, mut n: usize) -> bool {
-    let mut result = Vec::with_capacity(n.min(8192));
-    let mut buf = [0u8; 8192];
+    let mut result = Vec::with_capacity(n.min(LUAL_BUFFERSIZE));
+    let mut buf = [0u8; LUAL_BUFFERSIZE];
     while n > 0 {
-        let to_read = n.min(buf.len());
-        let nr = unsafe { fread(buf.as_mut_ptr(), 1, to_read, fp) };
+        let want = n.min(buf.len());
+        let nr = unsafe { fread(buf.as_mut_ptr(), 1, want, fp) };
         result.extend_from_slice(&buf[..nr]);
         n -= nr;
-        if nr < to_read {
-            break; // EOF or error
+        if nr < want {
+            break;
         }
     }
-    // PUC-Rio: success if we read all bytes OR if we read at least something
     let success = n == 0 || !result.is_empty();
     let s = state.gc.intern_string(&result);
     state.push(Val::Str(s));
     success
 }
 
-/// Tests for EOF by reading and ungetting a character.
-///
-/// Pushes empty string and returns true if NOT at EOF.
-/// Matches PUC-Rio's `test_eof` in `liolib.c`.
+/// `test_eof`: pushes `""`; true unless at end of file.
 #[allow(unsafe_code)]
 fn test_eof(state: &mut LuaState, fp: *mut LibcFile) -> bool {
     let c = unsafe { getc(fp) };
@@ -618,516 +462,309 @@ fn test_eof(state: &mut LuaState, fp: *mut LibcFile) -> bool {
     c != EOF
 }
 
-/// Generic read function. Reads from file based on format arguments.
-///
-/// Matches PUC-Rio's `g_read` in `liolib.c`.
+/// `g_read`: reads by the formats in arguments `first..`.
 #[allow(unsafe_code)]
-fn g_read(state: &mut LuaState, fp: *mut LibcFile, first_arg: usize) -> LuaResult<u32> {
-    let n_total_args = nargs(state);
-    let n_read_args = n_total_args.saturating_sub(first_arg);
-
+fn g_read<'s>(cx: &mut Scope<'s>, fp: *mut LibcFile, first: usize) -> Ret<'s> {
+    let nargs = cx.nargs();
     unsafe { clearerr(fp) };
-
-    if n_read_args == 0 {
-        // No format arguments: default is read line.
-        let success = read_line(state, fp);
-        if unsafe { ferror(fp) } != 0 {
-            return pushresult(state, false, None);
-        }
-        if !success {
-            // Pop the failed result and push nil.
-            state.pop();
-            state.push(Val::Nil);
-        }
-        return Ok(1);
-    }
-
-    let mut count = 0u32;
+    let mut count = 0;
     let mut success = true;
-    for i in first_arg..n_total_args {
-        if !success {
-            break;
-        }
-        let val = arg(state, i);
-        match val {
-            Val::Num(d) => {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let n = d as usize;
-                if n == 0 {
-                    success = test_eof(state, fp);
-                } else {
-                    success = read_chars(state, fp, n);
+    if nargs < first {
+        success = read_line(cx.state(), fp);
+        count = 1;
+    } else {
+        cx.state().ensure_stack(nargs - first + 1 + LUA_MINSTACK);
+        let mut n = first;
+        while n <= nargs && success {
+            match cx.arg_raw(n) {
+                Some(Val::Num(d)) => {
+                    // `(size_t)lua_tointeger`: negative counts wrap.
+                    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                    let l = lua_integer(d) as usize;
+                    success = if l == 0 {
+                        test_eof(cx.state(), fp)
+                    } else {
+                        read_chars(cx.state(), fp, l)
+                    };
                 }
-                count += 1;
-            }
-            Val::Str(r) => {
-                let data = state
-                    .gc
-                    .string_arena
-                    .get(r)
-                    .map(|s| s.data().to_vec())
-                    .unwrap_or_default();
-                // Must start with '*'.
-                if data.first() != Some(&b'*') {
-                    return Err(bad_argument("read", i - first_arg + 1, "invalid option"));
+                Some(Val::Str(r)) => {
+                    let state = cx.state();
+                    let p = state.gc.string_arena.get(r).map_or(&b""[..], |s| s.data());
+                    let (star, kind) = (p.first() == Some(&b'*'), p.get(1).copied());
+                    if !star {
+                        return Err(state.arg_error(n, "invalid option"));
+                    }
+                    success = match kind {
+                        Some(b'n') => read_number(state, fp),
+                        Some(b'l') => read_line(state, fp),
+                        Some(b'a') => {
+                            read_chars(state, fp, usize::MAX);
+                            true
+                        }
+                        _ => return Err(state.arg_error(n, "invalid format")),
+                    };
                 }
-                match data.get(1) {
-                    Some(b'n') => {
-                        success = read_number(state, fp);
-                        count += 1;
-                    }
-                    Some(b'l') => {
-                        success = read_line(state, fp);
-                        count += 1;
-                    }
-                    Some(b'a') => {
-                        // Read all remaining content.
-                        read_chars(state, fp, usize::MAX);
-                        success = true; // always succeeds
-                        count += 1;
-                    }
-                    _ => {
-                        return Err(bad_argument("read", i - first_arg + 1, "invalid format"));
-                    }
-                }
+                _ => return Err(cx.state().arg_error(n, "invalid option")),
             }
-            _ => {
-                return Err(bad_argument("read", i - first_arg + 1, "invalid option"));
-            }
+            count += 1;
+            n += 1;
         }
     }
-
     if unsafe { ferror(fp) } != 0 {
-        return pushresult(state, false, None);
+        return pushresult(cx, false, None);
     }
-
     if !success {
-        // Pop the last pushed value and push nil.
-        state.pop();
-        state.push(Val::Nil);
+        cx.state().pop();
+        cx.push_raw(Val::Nil);
     }
-
-    Ok(count)
+    Ok(Rets::pushed(count))
 }
 
-/// `io.read(...)` -- Reads from the default input file.
-pub fn io_read(state: &mut LuaState) -> LuaResult<u32> {
-    let fp = getiofile_ptr(state, IO_INPUT_KEY)?;
-    g_read(state, fp, 0)
+/// `io.read(...)`
+pub(crate) fn io_read<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let fp = getiofile(cx, IO_INPUT_KEY)?;
+    g_read(cx, fp, 1)
 }
 
-/// `file:read(...)` -- Reads from the file handle.
-pub fn f_read(state: &mut LuaState) -> LuaResult<u32> {
-    let fp = tofile(state, 0)?;
-    g_read(state, fp, 1)
+/// `file:read(...)`
+pub(crate) fn f_read<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let (_, fp) = tofile(cx)?;
+    g_read(cx, fp, 2)
 }
 
 // ---------------------------------------------------------------------------
 // io.input / io.output
 // ---------------------------------------------------------------------------
 
-/// Generic get/set default I/O file.
-///
-/// - No args: return current default.
-/// - String arg: open file with given mode, set as default, return it.
-/// - File handle arg: set as default, return it.
-///
-/// Matches PUC-Rio's `g_iofile` in `liolib.c`.
-#[allow(unsafe_code)]
-fn g_iofile(state: &mut LuaState, key: &str, mode: &str) -> LuaResult<u32> {
-    if nargs(state) > 0 && !matches!(arg(state, 0), Val::Nil) {
-        let val = arg(state, 0);
-        if let Val::Str(_) = val {
-            // String argument: open the file.
-            let func_name = if key == IO_INPUT_KEY {
-                "input"
-            } else {
-                "output"
+/// `g_iofile`: with a file name (or number) opens it in `mode`; with a
+/// handle checks it is open; then makes it the default and returns the
+/// current default.
+fn g_iofile<'s>(cx: &mut Scope<'s>, key: &str, mode: &[u8]) -> Ret<'s> {
+    match cx.arg_raw(1) {
+        None | Some(Val::Nil) => {}
+        Some(Val::Str(_) | Val::Num(_)) => {
+            let name: LuaStr<'_> = cx.arg(1)?;
+            let name = name.as_bytes(cx).to_vec();
+            let ud = match open_file(cx, &name, mode)? {
+                Ok(ud) => ud,
+                Err(e) => return Err(fileerror(cx, 1, &name, &e)),
             };
-            let filename = check_string(state, func_name, 0)?;
-            let (ud_ref, ud_val) = newfile(state)?;
-
-            let mut fname_c = filename.clone();
-            fname_c.push(0);
-            let mut mode_c = mode.as_bytes().to_vec();
-            mode_c.push(0);
-
-            let fp = unsafe { fopen(fname_c.as_ptr(), mode_c.as_ptr()) };
-            if fp.is_null() {
-                let fname_str = String::from_utf8_lossy(&filename);
-                let os_err = std::io::Error::last_os_error();
-                return Err(bad_argument(
-                    func_name,
-                    1,
-                    &format!("{fname_str}: {os_err}"),
-                ));
-            }
-
-            let ud = state
-                .gc
-                .userdata
-                .get_mut(ud_ref)
-                .ok_or_else(|| runtime_error("file handle lost".into()))?;
-            let io_file = ud
-                .downcast_mut::<IoFile>()
-                .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-            io_file.file = fp;
-
-            setiofile(state, key, ud_val)?;
-        } else {
-            // Should be a file handle -- validate it.
-            let _ = topfile(state, 0)?;
-            setiofile(state, key, val)?;
+            cx.registry().raw_set(cx, key, ud)?;
+        }
+        Some(_) => {
+            let (ud, _) = tofile(cx)?;
+            cx.registry().raw_set(cx, key, ud)?;
         }
     }
-
-    // Return current default.
-    let ud_ref = getiofile(state, key)?;
-    state.push(Val::Userdata(ud_ref));
-    Ok(1)
+    let current: Value<'_> = cx.registry().raw_get(cx, key)?;
+    Ok(cx.ret(current))
 }
 
-/// `io.input([file])` -- Gets/sets the default input file.
-pub fn io_input(state: &mut LuaState) -> LuaResult<u32> {
-    g_iofile(state, IO_INPUT_KEY, "r")
+/// `io.input([file])`
+pub(crate) fn io_input<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    g_iofile(cx, IO_INPUT_KEY, b"r")
 }
 
-/// `io.output([file])` -- Gets/sets the default output file.
-pub fn io_output(state: &mut LuaState) -> LuaResult<u32> {
-    g_iofile(state, IO_OUTPUT_KEY, "w")
+/// `io.output([file])`
+pub(crate) fn io_output<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    g_iofile(cx, IO_OUTPUT_KEY, b"w")
 }
 
 // ---------------------------------------------------------------------------
-// file:seek([whence [, offset]])
+// file:seek / file:setvbuf
 // ---------------------------------------------------------------------------
 
-/// `file:seek([whence [, offset]])` -- Sets/gets the file position.
-///
-/// whence: "set" (default), "cur", "end". offset default 0.
-/// Returns new position or nil + error message.
-/// Matches PUC-Rio's `f_seek` in `liolib.c`.
+/// `file:seek([whence [, offset]])`
 #[allow(unsafe_code)]
-pub fn f_seek(state: &mut LuaState) -> LuaResult<u32> {
-    let fp = tofile(state, 0)?;
-
-    // Parse whence (default "cur").
-    let whence_str = opt_string(state, "seek", 1)?.unwrap_or_else(|| b"cur".to_vec());
-    let whence = match whence_str.as_slice() {
-        b"set" => SEEK_SET,
-        b"cur" => SEEK_CUR,
-        b"end" => SEEK_END,
-        _ => return Err(bad_argument("seek", 2, "invalid option")),
-    };
-
-    // Parse offset (default 0).
-    let offset = if nargs(state) > 2 && !matches!(arg(state, 2), Val::Nil) {
-        match arg(state, 2) {
-            Val::Num(d) => {
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    d as i64
-                }
-            }
-            _ => return Err(bad_argument("seek", 3, "number expected")),
-        }
-    } else {
-        0
-    };
-
-    let result = unsafe { fseek(fp, offset, whence) };
-    if result != 0 {
-        return pushresult(state, false, None);
+pub(crate) fn f_seek<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    const MODES: [i32; 3] = [SEEK_SET, SEEK_CUR, SEEK_END];
+    let (_, fp) = tofile(cx)?;
+    let op = check_option(cx, 2, Some("cur"), &["set", "cur", "end"])?;
+    let offset: Option<i64> = cx.arg(3)?;
+    if unsafe { fseek(fp, offset.unwrap_or(0), MODES[op]) } != 0 {
+        return pushresult(cx, false, None);
     }
-
-    let pos = unsafe { ftell(fp) };
     #[allow(clippy::cast_precision_loss)]
-    state.push(Val::Num(pos as f64));
-    Ok(1)
+    let pos = unsafe { ftell(fp) } as f64;
+    Ok(cx.ret(pos))
 }
 
-// ---------------------------------------------------------------------------
-// file:setvbuf(mode [, size])
-// ---------------------------------------------------------------------------
-
-/// `file:setvbuf(mode [, size])` -- Sets the buffering mode.
-///
-/// mode: "no", "full", "line". size defaults to LUAL_BUFFERSIZE.
-/// Matches PUC-Rio's `f_setvbuf` in `liolib.c`.
+/// `file:setvbuf(mode [, size])`
 #[allow(unsafe_code)]
-pub fn f_setvbuf(state: &mut LuaState) -> LuaResult<u32> {
-    let fp = tofile(state, 0)?;
-
-    let mode_str = check_string(state, "setvbuf", 1)?;
-    let mode = match mode_str.as_slice() {
-        b"no" => IONBF,
-        b"full" => IOFBF,
-        b"line" => IOLBF,
-        _ => return Err(bad_argument("setvbuf", 1, "invalid option")),
-    };
-
-    let size = if nargs(state) > 2 && !matches!(arg(state, 2), Val::Nil) {
-        match arg(state, 2) {
-            Val::Num(d) => {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                {
-                    d as usize
-                }
-            }
-            _ => LUAL_BUFFERSIZE,
-        }
-    } else {
-        LUAL_BUFFERSIZE
-    };
-
-    let result = unsafe { setvbuf(fp, std::ptr::null_mut(), mode, size) };
-    pushresult(state, result == 0, None)
+pub(crate) fn f_setvbuf<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    const MODES: [i32; 3] = [IONBF, IOFBF, IOLBF];
+    let (_, fp) = tofile(cx)?;
+    let op = check_option(cx, 2, None, &["no", "full", "line"])?;
+    let size: Option<i64> = cx.arg(3)?;
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let size = size.map_or(LUAL_BUFFERSIZE, |s| s as usize);
+    let res = unsafe { setvbuf(fp, std::ptr::null_mut(), MODES[op], size) };
+    pushresult(cx, res == 0, None)
 }
 
 // ---------------------------------------------------------------------------
-// Lines iterator
+// Lines
 // ---------------------------------------------------------------------------
 
-/// Creates an iterator closure that reads lines from a file.
-///
-/// Upvalues: `[file_userdata_val, toclose_bool]`.
-/// Matches PUC-Rio's `aux_lines` in `liolib.c`.
-fn aux_lines(state: &mut LuaState, file_val: Val, toclose: bool) -> u32 {
-    let closure = Closure::Rust(RustClosure {
-        native: None,
-        func: io_readline,
-        upvalues: vec![file_val, Val::Bool(toclose)],
-        name: "(for generator)".to_string(),
-        env: None,
-    });
-    let closure_ref = state.gc.alloc_closure(closure);
-    state.push(Val::Function(closure_ref));
-    1
+/// `aux_lines`: an iterator closure over `file`, closing it at end of
+/// file when `toclose`.
+fn aux_lines<'s>(cx: &mut Scope<'s>, file: Val, toclose: bool) -> Rets<'s> {
+    let f = super::alloc_rust_fn(
+        cx.state(),
+        "(for generator)",
+        io_readline,
+        vec![file, Val::Bool(toclose)],
+    );
+    cx.push_raw(f);
+    Rets::pushed(1)
 }
 
-/// Iterator function for `io.lines` / `file:lines()`.
-///
-/// Reads one line per call. On EOF, optionally closes the file (if
-/// upvalue[1] is true) and returns 0 to stop iteration.
-/// Matches PUC-Rio's `io_readline` in `liolib.c`.
+/// `io_readline`: the line iterator. Stack-style, as it reads its
+/// upvalues.
 #[allow(unsafe_code)]
 fn io_readline(state: &mut LuaState) -> LuaResult<u32> {
-    // Read upvalues from the closure.
-    let func_idx = state.call_stack[state.ci].func;
-    let func_val = state.stack_get(func_idx);
-    let Val::Function(closure_ref) = func_val else {
+    let func = state.stack_get(state.call_stack[state.ci].func);
+    let upvalues = match func {
+        Val::Function(r) => match state.gc.closures.get(r) {
+            Some(Closure::Rust(rc)) => rc.upvalues.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let (Some(&file), Some(toclose)) = (upvalues.first(), upvalues.get(1)) else {
         return Ok(0);
     };
-
-    let (file_val, toclose) = {
-        let cl = state
-            .gc
-            .closures
-            .get(closure_ref)
-            .ok_or_else(|| runtime_error("io_readline: invalid closure".into()))?;
-        let upvalues = match cl {
-            Closure::Rust(rc) => &rc.upvalues,
-            Closure::Lua(_) => return Ok(0),
-        };
-        if upvalues.len() < 2 {
-            return Ok(0);
-        }
-        (upvalues[0], matches!(upvalues[1], Val::Bool(true)))
+    let Val::Userdata(ud_ref) = file else {
+        return Ok(0);
     };
-
-    // Get the FILE* from the upvalue.
-    let Val::Userdata(ud_ref) = file_val else {
-        return Err(runtime_error("file is already closed".into()));
-    };
-    let fp = {
-        let ud = state
+    let fp = state
+        .gc
+        .userdata
+        .get(ud_ref)
+        .and_then(UserdataObj::downcast_ref::<IoFile>)
+        .map_or(std::ptr::null_mut(), |f| f.file);
+    if fp.is_null() {
+        return Err(runtime_error("file is already closed"));
+    }
+    let success = read_line(state, fp);
+    if unsafe { ferror(fp) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(runtime_error(&strerror(&err)));
+    }
+    if success {
+        return Ok(1);
+    }
+    if toclose.is_truthy() {
+        if let Some(f) = state
             .gc
             .userdata
-            .get(ud_ref)
-            .ok_or_else(|| runtime_error("file is already closed".into()))?;
-        let io_file = ud
-            .downcast_ref::<IoFile>()
-            .ok_or_else(|| runtime_error("file is already closed".into()))?;
-        if io_file.file.is_null() {
-            return Err(runtime_error("file is already closed".into()));
+            .get_mut(ud_ref)
+            .and_then(UserdataObj::downcast_mut::<IoFile>)
+        {
+            let (fp, is_pipe) = (f.file, f.is_pipe);
+            f.file = std::ptr::null_mut();
+            if is_pipe {
+                c_pclose(fp);
+            } else {
+                unsafe { fclose(fp) };
+            }
         }
-        io_file.file
-    };
-
-    let success = read_line(state, fp);
-
-    if unsafe { ferror(fp) } != 0 {
-        let os_err = std::io::Error::last_os_error();
-        return Err(runtime_error(os_err.to_string()));
     }
-
-    if success {
-        Ok(1)
-    } else {
-        // EOF: optionally close the file.
-        if toclose {
-            let _ = aux_close(state, ud_ref);
-        }
-        Ok(0)
-    }
+    Ok(0)
 }
 
-/// `file:lines()` -- Returns a line iterator.
-pub fn f_lines(state: &mut LuaState) -> LuaResult<u32> {
-    let _ = tofile(state, 0)?; // validate open file
-    let file_val = arg(state, 0);
-    Ok(aux_lines(state, file_val, false))
+/// `file:lines()`
+pub(crate) fn f_lines<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let (ud, _) = tofile(cx)?;
+    Ok(aux_lines(cx, ud.to_val(), false))
 }
 
-/// `io.lines([filename])` -- Returns a line iterator.
-///
-/// No args: iterate over default input.
-/// String arg: open file for reading, iterate, auto-close on EOF.
-/// Matches PUC-Rio's `io_lines` in `liolib.c`.
-#[allow(unsafe_code)]
-pub fn io_lines(state: &mut LuaState) -> LuaResult<u32> {
-    if nargs(state) == 0 || matches!(arg(state, 0), Val::Nil) {
-        // Use default input.
-        let ud_ref = getiofile(state, IO_INPUT_KEY)?;
-        let file_val = Val::Userdata(ud_ref);
-        return Ok(aux_lines(state, file_val, false));
+/// `io.lines([filename])`. Only an absent argument means the default
+/// input: `io.lines(nil)` is a type error in 5.1.1.
+pub(crate) fn io_lines<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    match cx.arg_raw(1) {
+        None => {
+            let v = default_file(cx, IO_INPUT_KEY)?;
+            if file_ptr(cx, v).is_null() {
+                return Err(closed_file_error());
+            }
+            Ok(aux_lines(cx, v, false))
+        }
+        Some(Val::Nil) => Err(cx.state().type_error(1, FILE_HANDLE)),
+        Some(_) => {
+            let name: LuaStr<'_> = cx.arg(1)?;
+            let name = name.as_bytes(cx).to_vec();
+            match open_file(cx, &name, b"r")? {
+                Ok(ud) => Ok(aux_lines(cx, ud.to_val(), true)),
+                Err(e) => Err(fileerror(cx, 1, &name, &e)),
+            }
+        }
     }
-
-    // Open the file for reading.
-    let filename = check_string(state, "lines", 0)?;
-    let (ud_ref, ud_val) = newfile(state)?;
-
-    let mut fname_c = filename.clone();
-    fname_c.push(0);
-    let mode_c = b"r\0";
-
-    let fp = unsafe { fopen(fname_c.as_ptr(), mode_c.as_ptr()) };
-    if fp.is_null() {
-        let fname_str = String::from_utf8_lossy(&filename);
-        let os_err = std::io::Error::last_os_error();
-        return Err(bad_argument("lines", 1, &format!("{fname_str}: {os_err}")));
-    }
-
-    let ud = state
-        .gc
-        .userdata
-        .get_mut(ud_ref)
-        .ok_or_else(|| runtime_error("file handle lost".into()))?;
-    let io_file = ud
-        .downcast_mut::<IoFile>()
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    io_file.file = fp;
-
-    Ok(aux_lines(state, ud_val, true)) // toclose=true: auto-close on EOF
 }
 
 // ---------------------------------------------------------------------------
-// io.tmpfile()
+// io.tmpfile / io.popen
 // ---------------------------------------------------------------------------
 
-/// `io.tmpfile()` -- Creates a temporary file.
-///
-/// Returns file handle or nil + error message.
-/// Matches PUC-Rio's `io_tmpfile` in `liolib.c`.
+/// `io.tmpfile()`
 #[allow(unsafe_code)]
-pub fn io_tmpfile(state: &mut LuaState) -> LuaResult<u32> {
-    let (ud_ref, ud_val) = newfile(state)?;
+pub(crate) fn io_tmpfile<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let ud = newfile(cx)?;
     let fp = unsafe { tmpfile() };
     if fp.is_null() {
-        return pushresult(state, false, None);
+        return pushresult(cx, false, None);
     }
-    let ud = state
-        .gc
-        .userdata
-        .get_mut(ud_ref)
-        .ok_or_else(|| runtime_error("file handle lost".into()))?;
-    let io_file = ud
-        .downcast_mut::<IoFile>()
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    io_file.file = fp;
-
-    state.push(ud_val);
-    Ok(1)
+    set_file(cx, ud, fp, false);
+    Ok(cx.ret(ud))
 }
 
-// ---------------------------------------------------------------------------
-// io.popen(prog [, mode])
-// ---------------------------------------------------------------------------
-
-/// `io.popen(prog [, mode])` -- Opens a process with a pipe.
-///
-/// Returns file handle or nil + error message.
-/// Matches PUC-Rio's `io_popen` in `liolib.c`.
-#[allow(unsafe_code)]
-pub fn io_popen(state: &mut LuaState) -> LuaResult<u32> {
-    let command = check_string(state, "popen", 0)?;
-    let mode = opt_string(state, "popen", 1)?.unwrap_or_else(|| b"r".to_vec());
-
-    let (ud_ref, ud_val) = newfile(state)?;
-
-    let mut cmd_c = command.clone();
-    cmd_c.push(0);
-    let mut mode_c = mode;
-    mode_c.push(0);
-
-    let fp = c_popen(cmd_c.as_ptr(), mode_c.as_ptr());
+/// `io.popen(prog [, mode])`
+pub(crate) fn io_popen<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let (prog, mode): (LuaStr<'s>, Option<LuaStr<'s>>) = cx.args()?;
+    let prog = prog.as_bytes(cx).to_vec();
+    let mode = mode.map_or_else(|| b"r".to_vec(), |m| m.as_bytes(cx).to_vec());
+    let ud = newfile(cx)?;
+    let (cmd, mode_c) = (c_string(&prog), c_string(&mode));
+    let fp = c_popen(cmd.as_ptr(), mode_c.as_ptr());
     if fp.is_null() {
-        let cmd_str = String::from_utf8_lossy(&command);
-        return pushresult(state, false, Some(&cmd_str));
+        return pushresult(cx, false, Some(&prog));
     }
-
-    let ud = state
-        .gc
-        .userdata
-        .get_mut(ud_ref)
-        .ok_or_else(|| runtime_error("file handle lost".into()))?;
-    let io_file = ud
-        .downcast_mut::<IoFile>()
-        .ok_or_else(|| runtime_error("invalid file handle".into()))?;
-    io_file.file = fp;
-    io_file.is_pipe = true;
-
-    state.push(ud_val);
-    Ok(1)
+    set_file(cx, ud, fp, true);
+    Ok(cx.ret(ud))
 }
 
 // ---------------------------------------------------------------------------
-// Registration: metatable creation + library opening
+// Registration
 // ---------------------------------------------------------------------------
 
-/// Creates the FILE* metatable with all file methods and metamethods.
-///
-/// Matches PUC-Rio's `createmeta` in `liolib.c`.
+/// `createmeta`: the `FILE*` metatable, indexing itself for methods.
 fn createmeta(state: &mut LuaState) -> LuaResult<GcRef<Table>> {
     let mt = super::new_metatable(state, FILE_HANDLE)?;
-
-    // Set __index = metatable (self-indexing for method lookup).
     let index_key = state.gc.intern_string(b"__index");
     let mt_table = state
         .gc
         .tables
         .get_mut(mt)
-        .ok_or_else(|| runtime_error("FILE* metatable not found".into()))?;
+        .ok_or_else(|| runtime_error("FILE* metatable not found"))?;
     mt_table.raw_set(Val::Str(index_key), Val::Table(mt), &state.gc.string_arena)?;
-
-    // Register file methods + metamethods.
-    super::register_table_fn(state, mt, "close", io_close)?;
-    super::register_table_fn(state, mt, "flush", f_flush)?;
-    super::register_table_fn(state, mt, "lines", f_lines)?;
-    super::register_table_fn(state, mt, "read", f_read)?;
-    super::register_table_fn(state, mt, "seek", f_seek)?;
-    super::register_table_fn(state, mt, "setvbuf", f_setvbuf)?;
-    super::register_table_fn(state, mt, "write", f_write)?;
-    super::register_table_fn(state, mt, "__gc", io_gc)?;
-    super::register_table_fn(state, mt, "__tostring", io_tostring)?;
-
+    for (name, f) in [
+        ("close", crate::native!(io_close)),
+        ("flush", crate::native!(f_flush)),
+        ("lines", crate::native!(f_lines)),
+        ("read", crate::native!(f_read)),
+        ("seek", crate::native!(f_seek)),
+        ("setvbuf", crate::native!(f_setvbuf)),
+        ("write", crate::native!(f_write)),
+        ("__gc", crate::native!(io_gc)),
+        ("__tostring", crate::native!(io_tostring)),
+    ] {
+        super::register_table_fn(state, mt, name, f.entry())?;
+    }
     Ok(mt)
 }
 
-/// Creates a standard file handle userdata (stdin/stdout/stderr) and
-/// stores it as a field on the io table + optionally as the default
-/// input/output in the registry.
-///
-/// Matches PUC-Rio's `createstdfile` in `liolib.c`.
+/// `createstdfile`: a standard handle stored as `io.<field_name>` and,
+/// with a key, as a default file.
 fn createstdfile(
     state: &mut LuaState,
     fp: *mut LibcFile,
@@ -1141,62 +778,58 @@ fn createstdfile(
         is_pipe: false,
         is_std_handle: true,
     };
-    let ud = Userdata::with_metatable(Box::new(io_file), mt);
-    let ud_ref = state.gc.alloc_userdata(ud);
-    let ud_val = Val::Userdata(ud_ref);
-
-    // Store in the io table.
-    let key = state.gc.intern_string(field_name.as_bytes());
+    let ud_val = Val::Userdata(
+        state
+            .gc
+            .alloc_userdata(UserdataObj::with_metatable(Box::new(io_file), mt)),
+    );
+    let key = Val::Str(state.gc.intern_string(field_name.as_bytes()));
     let table = state
         .gc
         .tables
         .get_mut(io_table)
-        .ok_or_else(|| runtime_error("io table not found".into()))?;
-    table.raw_set(Val::Str(key), ud_val, &state.gc.string_arena)?;
-
-    // Optionally store as default input/output.
+        .ok_or_else(|| runtime_error("io table not found"))?;
+    table.raw_set(key, ud_val, &state.gc.string_arena)?;
     if let Some(rkey) = registry_key {
-        setiofile(state, rkey, ud_val)?;
+        let rkey = Val::Str(state.gc.intern_string(rkey.as_bytes()));
+        let registry = state.registry;
+        let reg = state
+            .gc
+            .tables
+            .get_mut(registry)
+            .ok_or_else(|| runtime_error("registry not found"))?;
+        reg.raw_set(rkey, ud_val, &state.gc.string_arena)?;
     }
-
     Ok(())
 }
 
-/// Opens the I/O library and registers it as the `io` global.
-///
-/// Matches PUC-Rio's `luaopen_io` in `liolib.c`.
-#[allow(unsafe_code)]
+/// `luaopen_io`: registers the `io` global.
 pub fn open_io_lib(state: &mut LuaState) -> LuaResult<()> {
-    // Create FILE* metatable with methods.
     createmeta(state)?;
-
-    // Create the io library table.
     let io_table = state.gc.alloc_table(Table::new());
-
-    // Register library functions.
-    super::register_table_fn(state, io_table, "close", io_close)?;
-    super::register_table_fn(state, io_table, "flush", io_flush)?;
-    super::register_table_fn(state, io_table, "input", io_input)?;
-    super::register_table_fn(state, io_table, "lines", io_lines)?;
-    super::register_table_fn(state, io_table, "open", io_open)?;
-    super::register_table_fn(state, io_table, "output", io_output)?;
-    super::register_table_fn(state, io_table, "popen", io_popen)?;
-    super::register_table_fn(state, io_table, "read", io_read)?;
-    super::register_table_fn(state, io_table, "tmpfile", io_tmpfile)?;
-    super::register_table_fn(state, io_table, "type", io_type)?;
-    super::register_table_fn(state, io_table, "write", io_write)?;
-
-    // Create standard file handles.
+    for (name, f) in [
+        ("close", crate::native!(io_close)),
+        ("flush", crate::native!(io_flush)),
+        ("input", crate::native!(io_input)),
+        ("lines", crate::native!(io_lines)),
+        ("open", crate::native!(io_open)),
+        ("output", crate::native!(io_output)),
+        ("popen", crate::native!(io_popen)),
+        ("read", crate::native!(io_read)),
+        ("tmpfile", crate::native!(io_tmpfile)),
+        ("type", crate::native!(io_type)),
+        ("write", crate::native!(io_write)),
+    ] {
+        super::register_table_fn(state, io_table, name, f.entry())?;
+    }
     createstdfile(state, c_stdin(), io_table, "stdin", Some(IO_INPUT_KEY))?;
     createstdfile(state, c_stdout(), io_table, "stdout", Some(IO_OUTPUT_KEY))?;
     createstdfile(state, c_stderr(), io_table, "stderr", None)?;
-
-    // Register as global "io".
     super::register_global_val(state, "io", Val::Table(io_table))?;
-
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
