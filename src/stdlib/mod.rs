@@ -207,37 +207,37 @@ fn open_table_lib(state: &mut LuaState) -> LuaResult<()> {
 fn open_math_lib(state: &mut LuaState) -> LuaResult<()> {
     let math_table = state.gc.alloc_table(Table::new());
 
-    register_table_fn(state, math_table, "abs", math::math_abs)?;
-    register_table_fn(state, math_table, "acos", math::math_acos)?;
-    register_table_fn(state, math_table, "asin", math::math_asin)?;
-    register_table_fn(state, math_table, "atan", math::math_atan)?;
-    register_table_fn(state, math_table, "atan2", math::math_atan2)?;
-    register_table_fn(state, math_table, "ceil", math::math_ceil)?;
-    register_table_fn(state, math_table, "cos", math::math_cos)?;
-    register_table_fn(state, math_table, "cosh", math::math_cosh)?;
-    register_table_fn(state, math_table, "deg", math::math_deg)?;
-    register_table_fn(state, math_table, "exp", math::math_exp)?;
-    register_table_fn(state, math_table, "floor", math::math_floor)?;
-    register_table_fn(state, math_table, "fmod", math::math_fmod)?;
-    register_table_fn(state, math_table, "frexp", math::math_frexp)?;
-    register_table_fn(state, math_table, "ldexp", math::math_ldexp)?;
-    register_table_fn(state, math_table, "log", math::math_log)?;
-    register_table_fn(state, math_table, "log10", math::math_log10)?;
-    register_table_fn(state, math_table, "max", math::math_max)?;
-    register_table_fn(state, math_table, "min", math::math_min)?;
-    register_table_fn(state, math_table, "modf", math::math_modf)?;
-    register_table_fn(state, math_table, "pow", math::math_pow)?;
-    register_table_fn(state, math_table, "rad", math::math_rad)?;
-    register_table_fn(state, math_table, "random", math::math_random)?;
-    register_table_fn(state, math_table, "randomseed", math::math_randomseed)?;
-    register_table_fn(state, math_table, "sin", math::math_sin)?;
-    register_table_fn(state, math_table, "sinh", math::math_sinh)?;
-    register_table_fn(state, math_table, "sqrt", math::math_sqrt)?;
-    register_table_fn(state, math_table, "tan", math::math_tan)?;
-    register_table_fn(state, math_table, "tanh", math::math_tanh)?;
+    register_table_fn(state, math_table, "abs", crate::native!(math::math_abs).entry())?;
+    register_table_fn(state, math_table, "acos", crate::native!(math::math_acos).entry())?;
+    register_table_fn(state, math_table, "asin", crate::native!(math::math_asin).entry())?;
+    register_table_fn(state, math_table, "atan", crate::native!(math::math_atan).entry())?;
+    register_table_fn(state, math_table, "atan2", crate::native!(math::math_atan2).entry())?;
+    register_table_fn(state, math_table, "ceil", crate::native!(math::math_ceil).entry())?;
+    register_table_fn(state, math_table, "cos", crate::native!(math::math_cos).entry())?;
+    register_table_fn(state, math_table, "cosh", crate::native!(math::math_cosh).entry())?;
+    register_table_fn(state, math_table, "deg", crate::native!(math::math_deg).entry())?;
+    register_table_fn(state, math_table, "exp", crate::native!(math::math_exp).entry())?;
+    register_table_fn(state, math_table, "floor", crate::native!(math::math_floor).entry())?;
+    register_table_fn(state, math_table, "fmod", crate::native!(math::math_fmod).entry())?;
+    register_table_fn(state, math_table, "frexp", crate::native!(math::math_frexp).entry())?;
+    register_table_fn(state, math_table, "ldexp", crate::native!(math::math_ldexp).entry())?;
+    register_table_fn(state, math_table, "log", crate::native!(math::math_log).entry())?;
+    register_table_fn(state, math_table, "log10", crate::native!(math::math_log10).entry())?;
+    register_table_fn(state, math_table, "max", crate::native!(math::math_max).entry())?;
+    register_table_fn(state, math_table, "min", crate::native!(math::math_min).entry())?;
+    register_table_fn(state, math_table, "modf", crate::native!(math::math_modf).entry())?;
+    register_table_fn(state, math_table, "pow", crate::native!(math::math_pow).entry())?;
+    register_table_fn(state, math_table, "rad", crate::native!(math::math_rad).entry())?;
+    register_table_fn(state, math_table, "random", crate::native!(math::math_random).entry())?;
+    register_table_fn(state, math_table, "randomseed", crate::native!(math::math_randomseed).entry())?;
+    register_table_fn(state, math_table, "sin", crate::native!(math::math_sin).entry())?;
+    register_table_fn(state, math_table, "sinh", crate::native!(math::math_sinh).entry())?;
+    register_table_fn(state, math_table, "sqrt", crate::native!(math::math_sqrt).entry())?;
+    register_table_fn(state, math_table, "tan", crate::native!(math::math_tan).entry())?;
+    register_table_fn(state, math_table, "tanh", crate::native!(math::math_tanh).entry())?;
 
     // Deprecated alias: mod = fmod (LUA_COMPAT_MOD, enabled by default).
-    register_table_fn(state, math_table, "mod", math::math_fmod)?;
+    register_table_fn(state, math_table, "mod", crate::native!(math::math_fmod).entry())?;
 
     // Constants: math.pi and math.huge.
     let pi_key = state.gc.intern_string(b"pi");

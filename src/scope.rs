@@ -524,6 +524,11 @@ impl StaticFn {
     pub const fn name(self) -> &'static str {
         self.name
     }
+
+    /// The compiled entry point, for registering through VM internals.
+    pub(crate) const fn entry(self) -> crate::vm::closure::RustFn {
+        self.entry
+    }
 }
 
 #[doc(hidden)]

@@ -3,8 +3,8 @@
 //! Reference: `lmathlib.c` in PUC-Rio Lua 5.1.1.
 
 use crate::error::{LuaError, LuaResult, RuntimeError};
+use crate::scope::{Rets, Scope};
 use crate::vm::state::LuaState;
-use crate::vm::value::Val;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -17,220 +17,112 @@ const RADIANS_PER_DEGREE: f64 = PI / 180.0;
 const RAND_MAX: u64 = 0x7FFF_FFFF;
 
 // ---------------------------------------------------------------------------
-// Argument helpers
+// Library functions
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn nargs(state: &LuaState) -> usize {
-    state.top.saturating_sub(state.base)
+type Ret<'s> = LuaResult<Rets<'s>>;
+
+/// Defines `math.name(x)` functions of one number.
+macro_rules! unary {
+    ($($name:ident => $f:expr;)*) => {$(
+        pub(crate) fn $name<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+            let x: f64 = cx.arg(1)?;
+            let f: fn(f64) -> f64 = $f;
+            Ok(cx.ret(f(x)))
+        }
+    )*};
 }
 
-// ---------------------------------------------------------------------------
-// Return helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-#[allow(clippy::unnecessary_wraps)]
-fn push_num(state: &mut LuaState, n: f64) -> LuaResult<u32> {
-    state.stack_set(state.base, Val::Num(n));
-    state.top = state.base + 1;
-    Ok(1)
+unary! {
+    math_abs => f64::abs;
+    math_sin => f64::sin;
+    math_cos => f64::cos;
+    math_tan => f64::tan;
+    math_sinh => f64::sinh;
+    math_cosh => f64::cosh;
+    math_tanh => f64::tanh;
+    math_asin => f64::asin;
+    math_acos => f64::acos;
+    math_atan => f64::atan;
+    math_ceil => f64::ceil;
+    math_floor => f64::floor;
+    math_sqrt => f64::sqrt;
+    math_exp => f64::exp;
+    math_log => f64::ln;
+    math_log10 => f64::log10;
+    math_deg => |x| x / RADIANS_PER_DEGREE;
+    math_rad => |x| x * RADIANS_PER_DEGREE;
 }
 
-// ---------------------------------------------------------------------------
-// Single-argument math functions
-// ---------------------------------------------------------------------------
+// The two-argument functions read argument 2 first. In `lmathlib.c` both
+// checks are arguments of one C call (`atan2(luaL_checknumber(L, 1),
+// luaL_checknumber(L, 2))`), which gcc evaluates right to left, so
+// PUC-Rio reports a bad second argument before a bad first one.
 
-pub fn math_abs(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.abs())
+pub(crate) fn math_atan2<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let x: f64 = cx.arg(2)?;
+    let y: f64 = cx.arg(1)?;
+    Ok(cx.ret(y.atan2(x)))
 }
 
-pub fn math_sin(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.sin())
-}
-
-pub fn math_cos(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.cos())
-}
-
-pub fn math_tan(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.tan())
-}
-
-pub fn math_sinh(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.sinh())
-}
-
-pub fn math_cosh(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.cosh())
-}
-
-pub fn math_tanh(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.tanh())
-}
-
-pub fn math_asin(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.asin())
-}
-
-pub fn math_acos(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.acos())
-}
-
-pub fn math_atan(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.atan())
-}
-
-pub fn math_ceil(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.ceil())
-}
-
-pub fn math_floor(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.floor())
-}
-
-pub fn math_sqrt(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.sqrt())
-}
-
-pub fn math_exp(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.exp())
-}
-
-pub fn math_log(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.ln())
-}
-
-pub fn math_log10(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x.log10())
-}
-
-// ---------------------------------------------------------------------------
-// Two-argument math functions
-// ---------------------------------------------------------------------------
-
-pub fn math_atan2(state: &mut LuaState) -> LuaResult<u32> {
-    let y = state.check_number(1)?;
-    let x = state.check_number(2)?;
-    push_num(state, y.atan2(x))
-}
-
-pub fn math_fmod(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    let y = state.check_number(2)?;
+pub(crate) fn math_fmod<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let y: f64 = cx.arg(2)?;
+    let x: f64 = cx.arg(1)?;
     // Rust's % operator for f64 is IEEE 754 remainder (same as C fmod).
-    push_num(state, x % y)
+    Ok(cx.ret(x % y))
 }
 
-pub fn math_pow(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    let y = state.check_number(2)?;
-    push_num(state, x.powf(y))
+pub(crate) fn math_pow<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let y: f64 = cx.arg(2)?;
+    let x: f64 = cx.arg(1)?;
+    Ok(cx.ret(x.powf(y)))
 }
 
-pub fn math_ldexp(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    #[allow(clippy::cast_possible_truncation)]
-    let e = state.check_integer(2)? as i32;
-    push_num(state, ldexp(x, e))
+pub(crate) fn math_ldexp<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    // `luaL_checkint`: the integer is truncated to a C `int`.
+    let e: i32 = cx.arg(2)?;
+    let x: f64 = cx.arg(1)?;
+    Ok(cx.ret(ldexp(x, e)))
 }
-
-// ---------------------------------------------------------------------------
-// Angle conversion
-// ---------------------------------------------------------------------------
-
-pub fn math_deg(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x / RADIANS_PER_DEGREE)
-}
-
-pub fn math_rad(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
-    push_num(state, x * RADIANS_PER_DEGREE)
-}
-
-// ---------------------------------------------------------------------------
-// Multi-return functions
-// ---------------------------------------------------------------------------
 
 /// `math.modf(x)` -- returns integer part and fractional part.
-pub fn math_modf(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
+///
+/// Like C's `modf`, the fractional part carries the sign of `x`, and is
+/// zero (not NaN) for infinities.
+pub(crate) fn math_modf<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let x: f64 = cx.arg(1)?;
     let ip = x.trunc();
-    let fp = x - ip;
-    state.ensure_stack(state.base + 2);
-    state.stack_set(state.base, Val::Num(ip));
-    state.stack_set(state.base + 1, Val::Num(fp));
-    state.top = state.base + 2;
-    Ok(2)
+    let fp = if x.is_infinite() { 0.0 } else { x - ip };
+    Ok(cx.ret((ip, fp.copysign(x))))
 }
 
 /// `math.frexp(x)` -- returns mantissa and exponent such that x = m * 2^e.
-pub fn math_frexp(state: &mut LuaState) -> LuaResult<u32> {
-    let x = state.check_number(1)?;
+pub(crate) fn math_frexp<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let x: f64 = cx.arg(1)?;
     let (m, e) = frexp(x);
-    state.ensure_stack(state.base + 2);
-    state.stack_set(state.base, Val::Num(m));
-    state.stack_set(state.base + 1, Val::Num(f64::from(e)));
-    state.top = state.base + 2;
-    Ok(2)
+    Ok(cx.ret((m, e)))
 }
 
-// ---------------------------------------------------------------------------
-// Variadic functions
-// ---------------------------------------------------------------------------
-
-/// `math.min(x, ...)` -- returns the minimum of its arguments.
-pub fn math_min(state: &mut LuaState) -> LuaResult<u32> {
-    let n = nargs(state);
-    if n == 0 {
-        return Err(state.type_error(1, "number"));
-    }
-    let mut dmin = state.check_number(1)?;
-    for i in 2..=n {
-        let d = state.check_number(i)?;
-        if d < dmin {
-            dmin = d;
+/// `math.min(x, ...)` / `math.max(x, ...)`: every argument must be a
+/// number, and there must be at least one.
+fn fold_numbers<'s>(cx: &mut Scope<'s>, keep_new: fn(f64, f64) -> bool) -> Ret<'s> {
+    let mut acc: f64 = cx.arg(1)?;
+    for i in 2..=cx.nargs() {
+        let d: f64 = cx.arg(i)?;
+        if keep_new(d, acc) {
+            acc = d;
         }
     }
-    push_num(state, dmin)
+    Ok(cx.ret(acc))
 }
 
-/// `math.max(x, ...)` -- returns the maximum of its arguments.
-pub fn math_max(state: &mut LuaState) -> LuaResult<u32> {
-    let n = nargs(state);
-    if n == 0 {
-        return Err(state.type_error(1, "number"));
-    }
-    let mut dmax = state.check_number(1)?;
-    for i in 2..=n {
-        let d = state.check_number(i)?;
-        if d > dmax {
-            dmax = d;
-        }
-    }
-    push_num(state, dmax)
+pub(crate) fn math_min<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    fold_numbers(cx, |d, acc| d < acc)
 }
 
-// ---------------------------------------------------------------------------
-// Random number generation
-// ---------------------------------------------------------------------------
+pub(crate) fn math_max<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    fold_numbers(cx, |d, acc| d > acc)
+}
 
 /// Linear congruential generator step.
 ///
@@ -250,39 +142,28 @@ fn rng_next(state: &mut LuaState) -> u64 {
 /// - No arguments: returns a uniform random float in `[0, 1)`.
 /// - One argument `u`: returns a random integer in `[1, u]`.
 /// - Two arguments `l, u`: returns a random integer in `[l, u]`.
-pub fn math_random(state: &mut LuaState) -> LuaResult<u32> {
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn math_random<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
     // Generate base random value r in [0, 1).
     // The `%` avoids the (rare) case of r==1, matching PUC-Rio.
-    let raw = rng_next(state);
-    #[allow(clippy::cast_precision_loss)]
+    let raw = rng_next(cx.state());
     let r: f64 = (raw % RAND_MAX) as f64 / RAND_MAX as f64;
 
-    let n = nargs(state);
-    match n {
-        0 => {
-            // No arguments: float in [0, 1).
-            push_num(state, r)
-        }
+    match cx.nargs() {
+        0 => Ok(cx.ret(r)),
         1 => {
-            // One argument: integer in [1, u].
-            let u = state.check_integer(1)?;
+            let u: i64 = cx.arg(1)?;
             if u < 1 {
-                return Err(state.arg_error(1, "interval is empty"));
+                return Err(cx.state().arg_error(1, "interval is empty"));
             }
-            #[allow(clippy::cast_precision_loss)]
-            let result = (r * u as f64).floor() + 1.0;
-            push_num(state, result)
+            Ok(cx.ret((r * u as f64).floor() + 1.0))
         }
         2 => {
-            // Two arguments: integer in [l, u].
-            let l = state.check_integer(1)?;
-            let u = state.check_integer(2)?;
+            let (l, u): (i64, i64) = cx.args()?;
             if l > u {
-                return Err(state.arg_error(2, "interval is empty"));
+                return Err(cx.state().arg_error(2, "interval is empty"));
             }
-            #[allow(clippy::cast_precision_loss)]
-            let result = (r * (u - l + 1) as f64).floor() + l as f64;
-            push_num(state, result)
+            Ok(cx.ret((r * (u - l + 1) as f64).floor() + l as f64))
         }
         _ => Err(LuaError::Runtime(RuntimeError {
             message: "wrong number of arguments".into(),
@@ -293,14 +174,11 @@ pub fn math_random(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 /// `math.randomseed(x)` -- sets the seed for the pseudo-random generator.
-pub fn math_randomseed(state: &mut LuaState) -> LuaResult<u32> {
-    let seed = state.check_integer(1)?;
-    #[allow(clippy::cast_sign_loss)]
-    {
-        state.rng_state = seed as u64;
-    }
-    state.top = state.base;
-    Ok(0)
+#[allow(clippy::cast_sign_loss)]
+pub(crate) fn math_randomseed<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let seed: i64 = cx.arg(1)?;
+    cx.state().rng_state = seed as u64;
+    Ok(Rets::none())
 }
 
 // ---------------------------------------------------------------------------
