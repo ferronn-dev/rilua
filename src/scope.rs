@@ -374,6 +374,13 @@ impl<'s> Scope<'s> {
         self.state.push(v);
     }
 
+    /// Raw value of argument `n` (1-based), or `None` if absent
+    /// (crate-internal: `lua_type` distinguishes nil from none).
+    #[inline]
+    pub(crate) fn arg_raw(&self, n: usize) -> Option<Val> {
+        self.arg_val(n)
+    }
+
     /// Raw value of argument `n` (1-based), or `None` if absent.
     #[inline]
     fn arg_val(&self, n: usize) -> Option<Val> {

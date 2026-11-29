@@ -107,8 +107,12 @@ pub(crate) fn coerce_to_number(val: Val, gc: &Gc) -> Option<f64> {
 /// Uses libc `strtod` for locale-aware decimal parsing. Supports hex
 /// (`0x`/`0X` prefix) via `strtoul`, and leading/trailing whitespace.
 pub(crate) fn str_to_number(data: &[u8]) -> Option<f64> {
+    // `luaO_str2d` parses the C string: it ends at the first NUL.
+    let data = data.split(|&b| b == 0).next().unwrap_or(data);
+    // C `isspace` (unlike `is_ascii_whitespace`, it includes `\v`).
+    let is_space = |b: &u8| matches!(*b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
     // Skip leading whitespace.
-    let start = data.iter().position(|&b| !b.is_ascii_whitespace())?;
+    let start = data.iter().position(|b| !is_space(b))?;
     let trimmed = &data[start..];
     if trimmed.is_empty() {
         return None;
@@ -138,7 +142,7 @@ pub(crate) fn str_to_number(data: &[u8]) -> Option<f64> {
     }
 
     // Check that remaining characters are only whitespace.
-    if rest.iter().all(u8::is_ascii_whitespace) {
+    if rest.iter().all(is_space) {
         Some(result)
     } else {
         None

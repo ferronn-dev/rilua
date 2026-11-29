@@ -146,33 +146,88 @@ pub fn open_libs_selective(state: &mut LuaState, libs: StdLib) -> LuaResult<()> 
 ///
 /// Follows PUC-Rio's `luaopen_base` pattern from `lbaselib.c`.
 fn open_base_lib(state: &mut LuaState) -> LuaResult<()> {
-    register_global_fn(state, "print", base::lua_print)?;
-    register_global_fn(state, "type", base::lua_type)?;
-    register_global_fn(state, "tostring", base::lua_tostring)?;
-    register_global_fn(state, "tonumber", base::lua_tonumber)?;
-    register_global_fn(state, "assert", base::lua_assert)?;
-    register_global_fn(state, "error", base::lua_error)?;
-    register_global_fn(state, "pcall", base::lua_pcall)?;
-    register_global_fn(state, "xpcall", base::lua_xpcall)?;
-    register_global_fn(state, "setmetatable", base::lua_setmetatable)?;
-    register_global_fn(state, "getmetatable", base::lua_getmetatable)?;
-    register_global_fn(state, "rawget", base::lua_rawget)?;
-    register_global_fn(state, "rawset", base::lua_rawset)?;
-    register_global_fn(state, "rawequal", base::lua_rawequal)?;
-    register_global_fn(state, "select", base::lua_select)?;
-    register_global_fn(state, "unpack", base::lua_unpack)?;
-    register_global_fn(state, "next", base::lua_next)?;
-    register_global_fn(state, "pairs", base::lua_pairs)?;
-    register_global_fn(state, "ipairs", base::lua_ipairs)?;
-    register_global_fn(state, "loadstring", base::lua_loadstring)?;
-    register_global_fn(state, "loadfile", base::lua_loadfile)?;
+    // `base_funcs`, in `lbaselib.c` order.
+    register_global_fn(state, "assert", crate::native!(base::lua_assert).entry())?;
+    register_global_fn(
+        state,
+        "collectgarbage",
+        crate::native!(base::lua_collectgarbage).entry(),
+    )?;
     register_global_fn(state, "dofile", base::lua_dofile)?;
-    register_global_fn(state, "load", base::lua_load)?;
-    register_global_fn(state, "collectgarbage", base::lua_collectgarbage)?;
-    register_global_fn(state, "setfenv", base::lua_setfenv)?;
+    register_global_fn(state, "error", crate::native!(base::lua_error).entry())?;
+    register_global_fn(state, "gcinfo", crate::native!(base::lua_gcinfo).entry())?;
     register_global_fn(state, "getfenv", base::lua_getfenv)?;
-    register_global_fn(state, "newproxy", base::lua_newproxy)?;
-    register_global_fn(state, "gcinfo", base::lua_gcinfo)?;
+    register_global_fn(
+        state,
+        "getmetatable",
+        crate::native!(base::lua_getmetatable).entry(),
+    )?;
+    register_global_fn(state, "loadfile", base::lua_loadfile)?;
+    register_global_fn(state, "load", base::lua_load)?;
+    register_global_fn(state, "loadstring", base::lua_loadstring)?;
+    register_global_fn(state, "next", crate::native!(base::lua_next).entry())?;
+    register_global_fn(state, "pcall", base::lua_pcall)?;
+    register_global_fn(state, "print", crate::native!(base::lua_print).entry())?;
+    register_global_fn(
+        state,
+        "rawequal",
+        crate::native!(base::lua_rawequal).entry(),
+    )?;
+    register_global_fn(state, "rawget", crate::native!(base::lua_rawget).entry())?;
+    register_global_fn(state, "rawset", crate::native!(base::lua_rawset).entry())?;
+    register_global_fn(state, "select", base::lua_select)?;
+    register_global_fn(state, "setfenv", base::lua_setfenv)?;
+    register_global_fn(
+        state,
+        "setmetatable",
+        crate::native!(base::lua_setmetatable).entry(),
+    )?;
+    register_global_fn(
+        state,
+        "tonumber",
+        crate::native!(base::lua_tonumber).entry(),
+    )?;
+    register_global_fn(
+        state,
+        "tostring",
+        crate::native!(base::lua_tostring).entry(),
+    )?;
+    register_global_fn(state, "type", crate::native!(base::lua_type).entry())?;
+    register_global_fn(state, "unpack", crate::native!(base::lua_unpack).entry())?;
+    register_global_fn(state, "xpcall", base::lua_xpcall)?;
+
+    // `auxopen`: ipairs and pairs carry their iterator as upvalue 1. The
+    // `next` given to pairs is its own closure, distinct from the global.
+    let ipairs_aux = alloc_rust_fn(
+        state,
+        "ipairsaux",
+        crate::native!(base::ipairs_aux).entry(),
+        Vec::new(),
+    );
+    register_global_closure(state, "ipairs", base::lua_ipairs, vec![ipairs_aux])?;
+    let pairs_next = alloc_rust_fn(
+        state,
+        "next",
+        crate::native!(base::lua_next).entry(),
+        Vec::new(),
+    );
+    register_global_closure(state, "pairs", base::lua_pairs, vec![pairs_next])?;
+
+    // newproxy's upvalue: a table with weak keys and values that is its
+    // own metatable ({ __mode = "kv" }).
+    let weak = state.gc.alloc_table(Table::new());
+    let mode_key = state.gc.intern_string(b"__mode");
+    let kv = state.gc.intern_string(b"kv");
+    if let Some(t) = state.gc.tables.get_mut(weak) {
+        t.raw_set(Val::Str(mode_key), Val::Str(kv), &state.gc.string_arena)?;
+    }
+    state.gc.set_table_metatable(weak, Some(weak));
+    register_global_closure(
+        state,
+        "newproxy",
+        base::lua_newproxy,
+        vec![Val::Table(weak)],
+    )?;
 
     // Global values: _G (self-referential) and _VERSION.
     register_global_val(state, "_G", Val::Table(state.global))?;
@@ -741,6 +796,24 @@ fn open_debug_lib(state: &mut LuaState) -> LuaResult<()> {
 
     register_global_val(state, "debug", Val::Table(debug_table))?;
     Ok(())
+}
+
+/// Allocates a Rust closure with the given upvalues.
+fn alloc_rust_fn(state: &mut LuaState, name: &str, func: RustFn, upvalues: Vec<Val>) -> Val {
+    let mut rc = RustClosure::new(func, name);
+    rc.upvalues = upvalues;
+    Val::Function(state.gc.alloc_closure(Closure::Rust(rc)))
+}
+
+/// Sets a global to a Rust closure with upvalues (`lua_pushcclosure`).
+fn register_global_closure(
+    state: &mut LuaState,
+    name: &str,
+    func: RustFn,
+    upvalues: Vec<Val>,
+) -> LuaResult<()> {
+    let f = alloc_rust_fn(state, name, func, upvalues);
+    register_global_val(state, name, f)
 }
 
 /// Creates a `RustClosure`, interns the name string, and sets it
