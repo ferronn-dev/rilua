@@ -1086,10 +1086,7 @@ fn make_module_wrapper(
 
         let entry: crate::dynmod::RiluaModuleEntry = unsafe { std::mem::transmute(ptr) };
 
-        match crate::dynmod::call_entry_point(entry, state) {
-            Ok(n) => Ok(n as u32),
-            Err(msg) => Err(simple_error(msg)),
-        }
+        crate::dynmod::call_entry_point(entry, state)
     };
 
     let closure = Closure::Rust(RustClosure {

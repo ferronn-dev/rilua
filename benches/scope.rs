@@ -9,28 +9,50 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
-use rilua::scope::{Function as SFunction, Global, LuaStr, Table as STable};
+use rilua::scope::{Function as SFunction, Global, LuaStr, Table as STable, Value};
+use rilua::vm::closure::{Closure, RustClosure, RustFn};
 use rilua::vm::state::LuaState;
 use rilua::vm::value::Val;
-use rilua::{Function, Lua, LuaApiMut, LuaResult, StdLib};
+use rilua::{Lua, LuaResult, StdLib};
 
 const CALLS: usize = 10_000;
 
 /// Registers a set of benchmark natives in a state.
 type Register = fn(&mut Lua);
 
-/// Compiles `body` (which may use `N`) into a function kept alive as a
-/// global, so each iteration only pays for running it.
-fn prepare(lua: &mut Lua, body: &str) -> Function {
+/// Compiles `body` (which may use `N`) into a rooted function, so each
+/// iteration only pays for running it.
+fn prepare(lua: &mut Lua, body: &str) -> Global<SFunction<'static>> {
     let src = format!("local N = {CALLS}\n{body}");
-    let f = lua.load(&src).expect("compile");
-    lua.set_global_val("__bench_fn", Val::Function(f.gc_ref()))
-        .expect("anchor");
-    f
+    lua.scope(|cx| {
+        let f = cx.load(src, "=bench")?;
+        Ok(Global::new(cx, f))
+    })
+    .expect("compile")
 }
 
-fn run(lua: &mut Lua, f: Function) {
-    black_box(lua.call_function(&f, &[]).expect("run"));
+fn run(lua: &mut Lua, f: &Global<SFunction<'static>>) {
+    lua.scope(|cx| {
+        let f = f.get(cx);
+        let v: Value<'_> = f.call(cx, ())?;
+        black_box(v.is_nil());
+        Ok(())
+    })
+    .expect("run");
+}
+
+/// Registers a stack-style `RustFn` as a global, through VM internals
+/// (the public API no longer exposes this convention).
+fn register_rustfn(lua: &mut Lua, name: &'static str, f: RustFn) {
+    lua.scope(|cx| {
+        let st = cx.state();
+        let r = st
+            .gc
+            .alloc_closure(Closure::Rust(RustClosure::new(f, name)));
+        let v = cx.adopt(Val::Function(r));
+        cx.globals().set(cx, name, v)
+    })
+    .expect("register");
 }
 
 // ---------------------------------------------------------------------------
@@ -68,8 +90,9 @@ fn stack_newt(state: &mut LuaState) -> LuaResult<u32> {
     let t = state
         .gc
         .alloc_table(rilua::vm::table::Table::with_sizes(1, 0));
-    let tbl = rilua::Table::from_gc_ref(t);
-    tbl.raw_set(state, Val::Num(1.0), Val::Num(x))?;
+    if let Some(tbl) = state.gc.tables.get_mut(t) {
+        tbl.raw_set(Val::Num(1.0), Val::Num(x), &state.gc.string_arena)?;
+    }
     state.push(Val::Table(t));
     Ok(1)
 }
@@ -93,11 +116,11 @@ fn stack_apply(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn register_stack(lua: &mut Lua) {
-    lua.register_function("add", stack_add).unwrap();
-    lua.register_function("tlen", stack_tlen).unwrap();
-    lua.register_function("slen", stack_slen).unwrap();
-    lua.register_function("newt", stack_newt).unwrap();
-    lua.register_function("apply", stack_apply).unwrap();
+    register_rustfn(lua, "add", stack_add);
+    register_rustfn(lua, "tlen", stack_tlen);
+    register_rustfn(lua, "slen", stack_slen);
+    register_rustfn(lua, "newt", stack_newt);
+    register_rustfn(lua, "apply", stack_apply);
 }
 
 fn static_add<'s>(cx: &mut rilua::scope::Scope<'s>) -> LuaResult<rilua::scope::Rets<'s>> {
@@ -223,7 +246,7 @@ fn bench_native_call(c: &mut Criterion) {
             register(&mut lua);
             let f = prepare(&mut lua, body);
             group.bench_function(BenchmarkId::new(*name, style), |b| {
-                b.iter(|| run(&mut lua, f));
+                b.iter(|| run(&mut lua, &f));
             });
         }
     }
@@ -238,24 +261,6 @@ const HOST_OPS: usize = 1000;
 
 fn bench_host_api(c: &mut Criterion) {
     let mut group = c.benchmark_group("host_api");
-
-    group.bench_function("handles_raw_set_get_1k", |b| {
-        let mut lua = Lua::new_with(StdLib::BASE).unwrap();
-        let t = lua.create_table();
-        lua.set_global_val("__t", Val::Table(t.gc_ref())).unwrap();
-        b.iter(|| {
-            let st = lua.state_mut();
-            let mut s = 0.0;
-            for i in 0..HOST_OPS {
-                let k = Val::Num(i as f64);
-                t.raw_set(st, k, Val::Num(i as f64)).unwrap();
-                if let Val::Num(n) = t.raw_get(st, k).unwrap() {
-                    s += n;
-                }
-            }
-            black_box(s)
-        });
-    });
 
     group.bench_function("scoped_raw_set_get_1k", |b| {
         let mut lua = Lua::new_with(StdLib::BASE).unwrap();

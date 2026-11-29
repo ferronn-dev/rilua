@@ -13,44 +13,47 @@
 //! # Usage
 //!
 //! ```rust
-//! use rilua::{Lua, LuaApiMut};
+//! use rilua::Lua;
 //!
 //! let mut lua = Lua::new().unwrap();
 //! lua.exec("print(1 + 2)").unwrap();
 //!
-//! lua.set_global("x", 42.0).unwrap();
-//! let x: f64 = lua.global("x").unwrap();
+//! // Rust reaches Lua values through scoped handles; see `scope`.
+//! let x: f64 = lua
+//!     .scope(|cx| {
+//!         let g = cx.globals();
+//!         g.set(cx, "x", 42.0)?;
+//!         g.get(cx, "x")
+//!     })
+//!     .unwrap();
 //! assert_eq!(x, 42.0);
 //! ```
 
-pub mod api;
+// Internal modules. They are public only so that rilua's own tools
+// (`riluac`, fuzzers, benchmarks) can reach them; they are not part of
+// the supported API and change without notice.
+#[doc(hidden)]
 pub mod compiler;
-pub mod conversion;
 #[cfg(feature = "dynmod")]
 pub mod dynmod;
 pub mod error;
-pub mod handles;
 pub(crate) mod platform;
 pub mod scope;
+#[doc(hidden)]
 pub mod stdlib;
+#[doc(hidden)]
 pub mod vm;
 
-// Re-exports for public API.
-pub use api::{LuaApi, LuaApiMut};
-pub use conversion::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti};
 pub use error::{LuaError, LuaResult, RuntimeError, runtime_error};
-pub use handles::{AnyUserData, Function, Table, Thread};
 pub use stdlib::StdLib;
-pub use vm::closure::RustFn;
-pub use vm::proto::ProtoRef;
 pub use vm::state::ThreadStatus;
-pub use vm::value::Val;
 
 use vm::callinfo::LUA_MULTRET;
 use vm::closure::{Closure, LuaClosure};
 use vm::execute::{CallResult, execute};
-use vm::proto::Proto;
+use vm::proto::{Proto, ProtoRef};
 use vm::state::{Gc, LuaState};
+use vm::value::Val;
 
 // ---------------------------------------------------------------------------
 // Interrupt flag — cross-platform, WASM-safe
@@ -106,18 +109,6 @@ pub(crate) fn check_interrupted() -> bool {
 /// struct.
 pub struct Lua {
     state: LuaState,
-}
-
-impl LuaApi for Lua {
-    fn state(&self) -> &LuaState {
-        &self.state
-    }
-}
-
-impl LuaApiMut for Lua {
-    fn state_mut(&mut self) -> &mut LuaState {
-        &mut self.state
-    }
 }
 
 // SAFETY: With the `send` feature enabled, all fields of `LuaState` are
@@ -222,191 +213,45 @@ impl Lua {
     }
 
     // -----------------------------------------------------------------------
-    // Calling loaded functions
+    // Garbage collector control (`collectgarbage` equivalents)
     // -----------------------------------------------------------------------
 
-    /// Calls a loaded `Function` handle with arguments and returns results.
-    ///
-    /// Sets up the stack: push function, push args, precall, execute,
-    /// collect results. Used by the REPL to execute loaded chunks and
-    /// print results, and by `-l` to call `require`.
-    pub fn call_function(&mut self, func: &Function, args: &[Val]) -> LuaResult<Vec<Val>> {
-        // Push the function at the current top.
-        let func_idx = self.state.top;
-        self.state.ensure_stack(func_idx + 1 + args.len());
-        self.state.stack_set(func_idx, Val::Function(func.0));
-        self.state.top = func_idx + 1;
-
-        // Push arguments.
-        for arg in args {
-            let top = self.state.top;
-            self.state.stack_set(top, *arg);
-            self.state.top = top + 1;
-        }
-
-        // Save the base index so we know where results land.
-        let save_base = self.state.base;
-        self.state.base = func_idx + 1;
-
-        // Call with LUA_MULTRET to get all results.
-        match self.state.precall(func_idx, LUA_MULTRET)? {
-            CallResult::Lua => execute(&mut self.state)?,
-            CallResult::Rust => {}
-        }
-
-        // Collect results: they're at func_idx..self.state.top.
-        let results: Vec<Val> = (func_idx..self.state.top)
-            .map(|i| self.state.stack_get(i))
-            .collect();
-
-        // Restore state.
-        self.state.top = func_idx;
-        self.state.base = save_base;
-
-        Ok(results)
+    /// Runs a full collection cycle (`collectgarbage("collect")`).
+    pub fn gc_collect(&mut self) -> LuaResult<()> {
+        self.state.full_gc()
     }
 
-    /// Calls a loaded `Function` handle, appending a stack traceback on error.
-    ///
-    /// Identical to `call_function` but on runtime error, generates a
-    /// `debug.traceback`-style stack trace and appends it to the error
-    /// message. Used by the CLI to match PUC-Rio's `docall` pattern
-    /// where a C traceback function is the `lua_pcall` error handler.
-    ///
-    /// Because rilua uses `Result`-based errors (no `longjmp`), the call
-    /// stack is still intact after an error, so we generate the traceback
-    /// after the fact instead of through an error handler function.
-    pub fn call_function_traced(&mut self, func: &Function, args: &[Val]) -> LuaResult<Vec<Val>> {
-        // Push the function at the current top.
-        let func_idx = self.state.top;
-        self.state.ensure_stack(func_idx + 1 + args.len());
-        self.state.stack_set(func_idx, Val::Function(func.0));
-        self.state.top = func_idx + 1;
-
-        // Push arguments.
-        for arg in args {
-            let top = self.state.top;
-            self.state.stack_set(top, *arg);
-            self.state.top = top + 1;
-        }
-
-        // Save the base index so we know where results land.
-        let save_base = self.state.base;
-        let save_ci = self.state.ci;
-        self.state.base = func_idx + 1;
-
-        // Call with LUA_MULTRET to get all results.
-        let result = match self.state.precall(func_idx, LUA_MULTRET) {
-            Ok(CallResult::Lua) => execute(&mut self.state),
-            Ok(CallResult::Rust) => Ok(()),
-            Err(e) => Err(e),
-        };
-
-        match result {
-            Ok(()) => {
-                // Collect results: they're at func_idx..self.state.top.
-                let results: Vec<Val> = (func_idx..self.state.top)
-                    .map(|i| self.state.stack_get(i))
-                    .collect();
-
-                // Restore state.
-                self.state.top = func_idx;
-                self.state.base = save_base;
-
-                Ok(results)
-            }
-            Err(e) => {
-                // Generate traceback while the call stack is still intact.
-                let msg = e.to_string();
-                let traceback = stdlib::debug::generate_traceback(&self.state, &msg, 0);
-
-                // Restore state.
-                self.state.top = func_idx;
-                self.state.base = save_base;
-                self.state.ci = save_ci;
-
-                Err(LuaError::Runtime(RuntimeError {
-                    message: traceback,
-                    level: 0,
-                    traceback: vec![],
-                }))
-            }
-        }
+    /// Stops automatic collection (`collectgarbage("stop")`).
+    pub fn gc_stop(&mut self) {
+        self.state.gc.gc_state.gc_threshold = usize::MAX;
     }
 
-    // -----------------------------------------------------------------------
-    // File loading
-    // -----------------------------------------------------------------------
-
-    /// Reads a file (or stdin if `None`) and compiles it, returning a
-    /// function handle.
-    ///
-    /// The chunk name is set to `@path` for files, or `=stdin` for stdin.
-    /// Handles the shebang line (`#!`) that may appear in executable
-    /// Lua scripts.
-    pub fn load_file(&mut self, path: Option<&str>) -> LuaResult<Function> {
-        let (source, name) = if let Some(p) = path {
-            let bytes = std::fs::read(p).map_err(|e| {
-                LuaError::Runtime(RuntimeError {
-                    message: format!("cannot open {p}: {e}"),
-                    level: 0,
-                    traceback: vec![],
-                })
-            })?;
-            let name = format!("@{p}");
-            (bytes, name)
-        } else {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            std::io::stdin().read_to_end(&mut bytes).map_err(|e| {
-                LuaError::Runtime(RuntimeError {
-                    message: format!("cannot read stdin: {e}"),
-                    level: 0,
-                    traceback: vec![],
-                })
-            })?;
-            (bytes, "=stdin".to_string())
-        };
-        self.load_bytes(&source, &name)
+    /// Restarts automatic collection (`collectgarbage("restart")`).
+    pub fn gc_restart(&mut self) {
+        self.state.gc.gc_state.gc_threshold = self.state.gc.gc_state.total_bytes;
     }
 
-    /// Returns the next key-value pair after `key` in the table.
-    ///
-    /// Pass `Val::Nil` to start iteration. Returns `None` when the
-    /// table is exhausted. This mirrors PUC-Rio's `lua_next`.
-    pub fn table_next(&self, table: &Table, key: Val) -> LuaResult<Option<(Val, Val)>> {
-        let t = self.state.gc.tables.get(table.0).ok_or_else(|| {
-            LuaError::Runtime(RuntimeError {
-                message: "table has been collected".into(),
-                level: 0,
-                traceback: vec![],
-            })
-        })?;
-        t.next(key, &self.state.gc.string_arena)
+    /// Performs an incremental step with the given work budget. Returns
+    /// `true` if a cycle finished.
+    pub fn gc_step(&mut self, budget: i64) -> LuaResult<bool> {
+        self.state.gc_step(budget)
     }
 
-    /// Returns the byte content of a `Val::Str`.
-    ///
-    /// Returns `None` if the value is not a string or the string has
-    /// been collected.
-    pub fn val_as_bytes(&self, val: Val) -> Option<&[u8]> {
-        if let Val::Str(str_ref) = val {
-            self.state
-                .gc
-                .string_arena
-                .get(str_ref)
-                .map(vm::string::LuaString::data)
-        } else {
-            None
-        }
+    /// Memory in use, in bytes (`collectgarbage("count") * 1024`).
+    pub fn memory_used(&self) -> usize {
+        self.state.gc.gc_state.total_bytes
     }
 
-    /// Borrows a typed value from a userdata handle.
-    ///
-    /// Returns `None` if the stored type is not `T` or the userdata has
-    /// been collected.
-    pub fn borrow_userdata<T: std::any::Any>(&self, ud: &AnyUserData) -> Option<&T> {
-        ud.borrow::<T>(&self.state)
+    /// Sets the collector pause (`collectgarbage("setpause")`). Returns
+    /// the previous value.
+    pub fn gc_set_pause(&mut self, pause: u32) -> u32 {
+        std::mem::replace(&mut self.state.gc.gc_state.gc_pause, pause)
+    }
+
+    /// Sets the collector step multiplier (`collectgarbage("setstepmul")`).
+    /// Returns the previous value.
+    pub fn gc_set_step_multiplier(&mut self, stepmul: u32) -> u32 {
+        std::mem::replace(&mut self.state.gc.gc_state.gc_stepmul, stepmul)
     }
 
     // -----------------------------------------------------------------------
@@ -433,66 +278,21 @@ impl Lua {
         self.state.top = 1;
         self.state.base = 1;
 
-        match self.state.precall(0, LUA_MULTRET)? {
-            CallResult::Lua => execute(&mut self.state)?,
-            CallResult::Rust => {}
-        }
-
-        Ok(())
-    }
-
-    /// Reads a value from the global table by name.
-    ///
-    /// Uses `intern_string` (idempotent) to get the key reference, then
-    /// does a direct table lookup.
-    #[allow(dead_code)]
-    fn get_global_val(&mut self, name: &str) -> Val {
-        let key_ref = self.state.gc.intern_string(name.as_bytes());
-        let Some(global_table) = self.state.gc.tables.get(self.state.global) else {
-            return Val::Nil;
+        let save_ci = self.state.ci;
+        let result = match self.state.precall(0, LUA_MULTRET) {
+            Ok(CallResult::Lua) => execute(&mut self.state),
+            Ok(CallResult::Rust) => Ok(()),
+            Err(e) => Err(e),
         };
-        global_table.get_str(key_ref, &self.state.gc.string_arena)
+        if result.is_err() {
+            // Like `lua_pcall`: drop the failed chunk's frames so later
+            // calls (and their tracebacks) start from a clean stack.
+            self.state.ci = save_ci;
+            self.state.top = 1;
+            self.state.base = 1;
+        }
+        result
     }
-
-    /// Sets a value in the global table by name.
-    #[allow(dead_code)]
-    fn set_global_val(&mut self, name: &str, val: Val) -> LuaResult<()> {
-        let key_ref = self.state.gc.intern_string(name.as_bytes());
-        let key = Val::Str(key_ref);
-        let global = self.state.global;
-        let table = self.state.gc.tables.get_mut(global).ok_or_else(|| {
-            LuaError::Runtime(RuntimeError {
-                message: "global table not found".into(),
-                level: 0,
-                traceback: vec![],
-            })
-        })?;
-        table.raw_set(key, val, &self.state.gc.string_arena)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Backward-compatible free functions
-// ---------------------------------------------------------------------------
-
-/// Executes Lua source bytes as `"=(string)"`.
-///
-/// Compiles the source, registers the standard library, and runs the
-/// resulting chunk. Equivalent to `exec_with_name(source, "=(string)")`.
-pub fn exec(source: &[u8]) -> LuaResult<()> {
-    exec_with_name(source, "=(string)")
-}
-
-/// Executes Lua source bytes with the given chunk name.
-///
-/// Source is accepted as `&[u8]` because Lua files may contain arbitrary
-/// byte sequences (e.g. `\0`, `\255` in string literals).
-///
-/// Pipeline: compile -> patch string constants -> create state ->
-/// register stdlib -> create main closure -> precall -> execute.
-pub fn exec_with_name(source: &[u8], name: &str) -> LuaResult<()> {
-    let mut lua = Lua::new()?;
-    lua.exec_bytes(source, name)
 }
 
 // ---------------------------------------------------------------------------
@@ -548,280 +348,55 @@ pub(crate) fn patch_string_constants(proto: &mut Proto, gc: &mut Gc) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::float_cmp)]
+
     use super::*;
 
     #[test]
     fn lua_new_creates_working_state() {
-        let lua = Lua::new();
-        assert!(lua.is_ok());
+        let mut lua = Lua::new().unwrap();
+        lua.exec("assert(type(print) == 'function')").unwrap();
     }
 
     #[test]
     fn lua_new_empty_has_no_libs() {
         let mut lua = Lua::new_empty();
-        // `print` should not be defined.
-        let val: LuaResult<Val> = lua.global("print");
-        assert!(val.is_ok());
-        assert_eq!(val.ok(), Some(Val::Nil));
+        assert!(lua.exec("print(1)").is_err());
     }
 
     #[test]
     fn lua_new_with_selective() {
-        let lua = Lua::new_with(StdLib::BASE | StdLib::STRING);
-        assert!(lua.is_ok());
-    }
-
-    #[test]
-    fn lua_exec_string() {
-        let mut lua = Lua::new().ok().unwrap_or_else(Lua::new_empty);
-        let result = lua.exec("local x = 1 + 2");
-        assert!(result.is_ok());
+        let mut lua = Lua::new_with(StdLib::BASE | StdLib::MATH).unwrap();
+        lua.exec("assert(math.floor(1.5) == 1 and string == nil)")
+            .unwrap();
     }
 
     #[test]
     fn lua_exec_syntax_error() {
-        let mut lua = Lua::new().ok().unwrap_or_else(Lua::new_empty);
-        let result = lua.exec("if then end");
-        assert!(result.is_err());
+        let mut lua = Lua::new().unwrap();
+        assert!(matches!(lua.exec("local = 1"), Err(LuaError::Syntax(_))));
     }
 
     #[test]
-    fn lua_set_and_get_global_f64() {
-        let mut lua = Lua::new_empty();
-        lua.set_global("x", 42.0f64).ok();
-        let val: LuaResult<f64> = lua.global("x");
-        assert_eq!(val.ok(), Some(42.0));
-    }
-
-    #[test]
-    fn lua_set_and_get_global_string() {
-        let mut lua = Lua::new_empty();
-        lua.set_global("name", "hello").ok();
-        let val: LuaResult<String> = lua.global("name");
-        assert_eq!(val.ok(), Some("hello".to_string()));
-    }
-
-    #[test]
-    fn lua_set_and_get_global_bool() {
-        let mut lua = Lua::new_empty();
-        lua.set_global("flag", true).ok();
-        let val: LuaResult<bool> = lua.global("flag");
-        assert_eq!(val.ok(), Some(true));
-    }
-
-    #[test]
-    fn lua_set_and_get_global_nil() {
-        let mut lua = Lua::new_empty();
-        lua.set_global("x", 42.0f64).ok();
-        lua.set_global::<Option<f64>>("x", None).ok();
-        let val: LuaResult<Option<f64>> = lua.global("x");
-        assert_eq!(val.ok(), Some(None));
-    }
-
-    #[test]
-    fn lua_create_table() {
-        let mut lua = Lua::new_empty();
-        let t = lua.create_table();
-        t.raw_set(&mut lua.state, Val::Num(1.0), Val::Num(10.0))
-            .ok();
-        let v = t.raw_get(&lua.state, Val::Num(1.0));
-        assert_eq!(v.ok(), Some(Val::Num(10.0)));
-    }
-
-    #[test]
-    fn lua_register_function() {
-        let mut lua = Lua::new_empty();
-        let result = lua.register_function("myfn", |state| {
-            state.push(Val::Num(99.0));
-            Ok(1)
-        });
-        assert!(result.is_ok());
-        let val: LuaResult<Val> = lua.global("myfn");
-        assert!(matches!(val.ok(), Some(Val::Function(_))));
-    }
-
-    #[test]
-    fn lua_gc_methods() {
-        let mut lua = Lua::new_empty();
-        let count = lua.gc_count();
-        assert!(count > 0);
-
+    fn lua_gc_controls() {
+        let mut lua = Lua::new().unwrap();
+        lua.exec("t = {} for i = 1, 1000 do t[i] = {} end t = nil")
+            .unwrap();
+        let before = lua.memory_used();
+        lua.gc_collect().unwrap();
+        assert!(lua.memory_used() < before);
+        assert_eq!(lua.gc_set_pause(150), vm::gc::collector::DEFAULT_GC_PAUSE);
+        assert_eq!(lua.gc_set_pause(200), 150);
         lua.gc_stop();
-        assert_eq!(lua.state.gc.gc_state.gc_threshold, usize::MAX);
-
         lua.gc_restart();
-        assert_eq!(
-            lua.state.gc.gc_state.gc_threshold,
-            lua.state.gc.gc_state.total_bytes
-        );
-
-        let old_pause = lua.gc_set_pause(300);
-        assert_eq!(old_pause, 200); // default
-        assert_eq!(lua.state.gc.gc_state.gc_pause, 300);
-
-        let old_mul = lua.gc_set_step_multiplier(400);
-        assert_eq!(old_mul, 200); // default
-        assert_eq!(lua.state.gc.gc_state.gc_stepmul, 400);
-    }
-
-    #[test]
-    fn lua_gc_collect() {
-        let mut lua = Lua::new_empty();
-        let result = lua.gc_collect();
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn lua_load_and_check() {
-        let mut lua = Lua::new_empty();
-        let func = lua.load("return 42");
-        assert!(func.is_ok());
-        assert!(matches!(func.ok(), Some(Function(_))));
-    }
-
-    #[test]
-    fn lua_call_function_returns_results() {
-        let mut lua = Lua::new().ok().unwrap_or_else(Lua::new_empty);
-        let func = lua.load("return 1, 2, 3").ok();
-        assert!(func.is_some());
-        let func = func.unwrap_or_else(|| unreachable!());
-        let results = lua.call_function(&func, &[]);
-        assert!(results.is_ok());
-        let results = results.unwrap_or_default();
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0], Val::Num(1.0));
-        assert_eq!(results[1], Val::Num(2.0));
-        assert_eq!(results[2], Val::Num(3.0));
-    }
-
-    #[test]
-    fn lua_call_function_with_args() {
-        let mut lua = Lua::new().ok().unwrap_or_else(Lua::new_empty);
-        let func = lua.load("return select('#', ...)").ok();
-        assert!(func.is_some());
-        let func = func.unwrap_or_else(|| unreachable!());
-        let results = lua.call_function(&func, &[Val::Num(10.0), Val::Num(20.0)]);
-        assert!(results.is_ok());
-        let results = results.unwrap_or_default();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0], Val::Num(2.0));
-    }
-
-    #[test]
-    fn lua_call_function_no_results() {
-        let mut lua = Lua::new().ok().unwrap_or_else(Lua::new_empty);
-        let func = lua.load("local x = 1").ok();
-        assert!(func.is_some());
-        let func = func.unwrap_or_else(|| unreachable!());
-        let results = lua.call_function(&func, &[]);
-        assert!(results.is_ok());
-        let results = results.unwrap_or_default();
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn lua_create_string() {
-        let mut lua = Lua::new_empty();
-        let val = lua.create_string(b"hello");
-        assert!(matches!(val, Val::Str(_)));
-        // Create same string again: should return same reference.
-        let val2 = lua.create_string(b"hello");
-        assert_eq!(val, val2);
-    }
-
-    #[test]
-    fn lua_table_raw_set_via_api() {
-        let mut lua = Lua::new_empty();
-        let t = lua.create_table();
-        let result = lua.table_raw_set(&t, Val::Num(1.0), Val::Num(42.0));
-        assert!(result.is_ok());
-        let v = t.raw_get(&lua.state, Val::Num(1.0));
-        assert_eq!(v.ok(), Some(Val::Num(42.0)));
-    }
-
-    #[test]
-    fn lua_load_file_nonexistent() {
-        let mut lua = Lua::new_empty();
-        let result = lua.load_file(Some("/nonexistent/path/to/file.lua"));
-        assert!(result.is_err());
-    }
-
-    // -- Userdata API --
-
-    #[test]
-    fn lua_create_userdata() {
-        let mut lua = Lua::new_empty();
-        let ud = lua.create_userdata(42i64);
-        let val = ud.borrow::<i64>(&lua.state);
-        assert_eq!(val, Some(&42i64));
-    }
-
-    #[test]
-    fn lua_create_userdata_type_mismatch() {
-        let mut lua = Lua::new_empty();
-        let ud = lua.create_userdata(42i64);
-        assert!(ud.borrow::<String>(&lua.state).is_none());
-    }
-
-    #[test]
-    fn lua_create_typed_userdata_with_metatable() {
-        let mut lua = Lua::new_empty();
-        let ud = lua.create_typed_userdata(100u32, "MyType");
-        assert!(ud.is_ok());
-        let ud = ud.unwrap_or_else(|_| unreachable!());
-        // Metatable should be set.
-        let mt = ud.metatable(&lua.state);
-        assert!(mt.is_some());
-    }
-
-    #[test]
-    fn lua_userdata_metatable_caching() {
-        let mut lua = Lua::new_empty();
-        let mt1 = lua.create_userdata_metatable("CachedType");
-        assert!(mt1.is_ok());
-        let mt1 = mt1.unwrap_or_else(|_| unreachable!());
-
-        let mt2 = lua.create_userdata_metatable("CachedType");
-        assert!(mt2.is_ok());
-        let mt2 = mt2.unwrap_or_else(|_| unreachable!());
-
-        // Same name returns same metatable.
-        assert_eq!(mt1.gc_ref(), mt2.gc_ref());
-    }
-
-    #[test]
-    fn lua_create_userdata_set_global() {
-        let mut lua = Lua::new().ok().unwrap_or_else(Lua::new_empty);
-        let ud = lua.create_userdata(99i64);
-
-        // Set as global via IntoLua.
-        let val: Val = ud.into_lua(&mut lua).unwrap_or(Val::Nil);
-        lua.set_global_val("myud", val).ok();
-
-        // Retrieve it.
-        let got = lua.get_global_val("myud");
-        assert!(matches!(got, Val::Userdata(_)));
-    }
-
-    #[test]
-    fn backward_compat_exec() {
-        let result = exec(b"local x = 1 + 2");
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn backward_compat_exec_with_name() {
-        let result = exec_with_name(b"local x = 1 + 2", "=test");
-        assert!(result.is_ok());
+        while !lua.gc_step(1 << 20).unwrap() {}
     }
 
     // -- Interrupt flag --
 
     #[test]
     fn interrupt_flag_set_and_check() {
-        // Ensure clean state.
         clear_interrupted();
-
         set_interrupted();
         assert!(check_interrupted(), "flag should be true after set");
         assert!(!check_interrupted(), "flag should auto-clear after check");
@@ -830,7 +405,6 @@ mod tests {
     #[test]
     fn interrupt_flag_clear() {
         clear_interrupted();
-
         set_interrupted();
         clear_interrupted();
         assert!(!check_interrupted(), "flag should be false after clear");

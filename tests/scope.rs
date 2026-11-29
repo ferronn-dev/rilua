@@ -8,11 +8,10 @@
 
 use rilua::scope::{Function, Global, LuaStr, Table, Userdata, Value, Variadic};
 use rilua::vm::gc::collector::GcPhase;
-use rilua::{Lua, LuaApiMut, LuaError, runtime_error};
+use rilua::{Lua, LuaError, runtime_error};
 
-fn live_tables(lua: &Lua) -> u32 {
-    use rilua::LuaApi;
-    lua.state().gc.tables.len()
+fn live_tables(lua: &mut Lua) -> u32 {
+    lua.scope(|cx| Ok(cx.state().gc.tables.len())).unwrap()
 }
 
 fn err_msg(e: &LuaError) -> String {
@@ -42,7 +41,7 @@ fn host_handle_survives_full_gc() {
 fn handles_release_when_scope_ends() {
     let mut lua = Lua::new().unwrap();
     lua.gc_collect().unwrap();
-    let before = live_tables(&lua);
+    let before = live_tables(&mut lua);
     lua.scope(|cx| {
         for _ in 0..100 {
             cx.create_table();
@@ -51,9 +50,13 @@ fn handles_release_when_scope_ends() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(live_tables(&lua), before + 100, "rooted inside the scope");
+    assert_eq!(
+        live_tables(&mut lua),
+        before + 100,
+        "rooted inside the scope"
+    );
     lua.gc_collect().unwrap();
-    assert_eq!(live_tables(&lua), before, "released after the scope");
+    assert_eq!(live_tables(&mut lua), before, "released after the scope");
 }
 
 #[test]
@@ -121,7 +124,7 @@ fn handle_created_during_incremental_mark_survives() {
 fn global_outlives_scope_and_releases_on_drop() {
     let mut lua = Lua::new().unwrap();
     lua.gc_collect().unwrap();
-    let before = live_tables(&lua);
+    let before = live_tables(&mut lua);
     let g: Global<Table<'static>> = lua
         .scope(|cx| {
             let t = cx.create_table();
@@ -130,7 +133,7 @@ fn global_outlives_scope_and_releases_on_drop() {
         })
         .unwrap();
     lua.gc_collect().unwrap();
-    assert_eq!(live_tables(&lua), before + 1);
+    assert_eq!(live_tables(&mut lua), before + 1);
     let v: String = lua
         .scope(|cx| {
             let t = g.get(cx);
@@ -141,10 +144,10 @@ fn global_outlives_scope_and_releases_on_drop() {
     let g2 = g.clone();
     drop(g);
     lua.gc_collect().unwrap();
-    assert_eq!(live_tables(&lua), before + 1, "clone keeps it rooted");
+    assert_eq!(live_tables(&mut lua), before + 1, "clone keeps it rooted");
     drop(g2);
     lua.gc_collect().unwrap();
-    assert_eq!(live_tables(&lua), before);
+    assert_eq!(live_tables(&mut lua), before);
 }
 
 #[test]

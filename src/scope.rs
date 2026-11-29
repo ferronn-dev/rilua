@@ -66,12 +66,13 @@
 
 use std::marker::PhantomData;
 
-use crate::api::LuaApiMut;
 use crate::error::{LuaError, LuaResult, RuntimeError};
 use crate::vm::callinfo::LUA_MULTRET;
-use crate::vm::closure::{Closure, NativeFn, RustClosure};
+use crate::vm::closure::{Closure, LuaClosure, NativeFn, RustClosure, Upvalue};
+use crate::vm::execute::{CallResult, execute};
 use crate::vm::gc::arena::GcRef;
 use crate::vm::gc::collector::{ApiGlobal, ApiGlobalRef};
+use crate::vm::proto::ProtoRef;
 use crate::vm::state::{LuaState, LuaThread, ThreadStatus};
 use crate::vm::string::LuaString;
 use crate::vm::value::{Userdata as UserdataObj, Val};
@@ -141,15 +142,15 @@ impl<'s> Scope<'s> {
         f(&mut inner)
     }
 
-    /// Returns the underlying state, for interop with the stack API.
-    ///
-    /// Values read through it are not rooted; use [`Scope::adopt`] to root
-    /// one.
+    /// The underlying VM state. Internal and unstable: for rilua's own
+    /// tests and tools.
+    #[doc(hidden)]
     pub fn state(&mut self) -> &mut LuaState {
         self.state
     }
 
-    /// Roots a raw value in this scope.
+    /// Roots a raw value in this scope. Internal and unstable.
+    #[doc(hidden)]
     pub fn adopt(&mut self, val: Val) -> Value<'s> {
         self.root(val);
         Value::wrap(val)
@@ -265,10 +266,39 @@ impl<'s> Scope<'s> {
     /// `name` follows the chunk-name conventions of `load` (`=name`,
     /// `@file`).
     pub fn load(&mut self, source: impl AsRef<[u8]>, name: &str) -> LuaResult<Function<'s>> {
-        let f = LuaApiMut::load_bytes(&mut *self.state, source.as_ref(), name)?;
-        let r = f.gc_ref();
+        let proto = crate::compile_or_undump(source.as_ref(), name)?;
+        let mut proto = ProtoRef::try_unwrap(proto).unwrap_or_else(|rc| (*rc).clone());
+        crate::patch_string_constants(&mut proto, &mut self.state.gc);
+        let proto = ProtoRef::new(proto);
+        let num_upvalues = proto.num_upvalues as usize;
+        let mut lua_cl = LuaClosure::new(proto, self.state.global);
+        // Binary chunks may declare upvalues; give them fresh nil slots.
+        for _ in 0..num_upvalues {
+            let uv = self.state.gc.alloc_upvalue(Upvalue::new_closed(Val::Nil));
+            lua_cl.upvalues.push(uv);
+        }
+        let r = self.state.gc.alloc_closure(Closure::Lua(lua_cl));
         self.root(Val::Function(r));
         Ok(Function::wrap(r))
+    }
+
+    /// Reads a file (or stdin if `None`) and compiles it.
+    ///
+    /// The chunk name is `@path`, or `=stdin`, as in `luaL_loadfile`.
+    pub fn load_file(&mut self, path: Option<&str>) -> LuaResult<Function<'s>> {
+        let (source, name) = if let Some(p) = path {
+            let bytes = std::fs::read(p)
+                .map_err(|e| crate::runtime_error(format!("cannot open {p}: {e}")))?;
+            (bytes, format!("@{p}"))
+        } else {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut bytes)
+                .map_err(|e| crate::runtime_error(format!("cannot read stdin: {e}")))?;
+            (bytes, "=stdin".to_string())
+        };
+        self.load(source, &name)
     }
 
     /// Returns the table of globals.
@@ -355,22 +385,48 @@ impl<'s> Scope<'s> {
         &mut self,
         func: Val,
         args: A,
+        traced: bool,
     ) -> LuaResult<R> {
         let func_idx = self.state.top;
         let (save_base, save_ci) = (self.state.base, self.state.ci);
         self.state.push(func);
         args.push_into(self);
         let st = &mut *self.state;
-        match st.call_function(func_idx, R::WANTED) {
+        let result = if self.host {
+            // Top-level call, as `lua.c` makes with `lua_pcall`: no
+            // enclosing native frame, so the C-call counters stay as is.
+            st.base = func_idx + 1;
+            match st.precall(func_idx, R::WANTED) {
+                Ok(CallResult::Lua) => execute(st),
+                Ok(CallResult::Rust) => Ok(()),
+                Err(e) => Err(e),
+            }
+        } else {
+            st.call_function(func_idx, R::WANTED)
+        };
+        match result {
             Ok(()) => {
                 let first = func_idx;
                 let n = st.top - first;
                 // Results stay on the stack (rooted) during conversion.
                 let r = R::from_stack(self, first, n);
                 self.state.top = func_idx;
+                self.state.base = save_base;
                 r
             }
             Err(e) => {
+                // The call stack is still intact here, so a traceback can
+                // be built after the fact (no longjmp unwinding happened).
+                let e = if traced {
+                    let msg = e.to_string();
+                    LuaError::Runtime(RuntimeError {
+                        message: crate::stdlib::debug::generate_traceback(st, &msg, 0),
+                        level: 0,
+                        traceback: vec![],
+                    })
+                } else {
+                    e
+                };
                 // Inside a native call the frames must stay intact for
                 // error handlers (xpcall tracebacks); the enclosing pcall
                 // restores them. A host scope has no such caller.
@@ -799,7 +855,17 @@ impl Function<'_> {
         cx: &mut Scope<'x>,
         args: A,
     ) -> LuaResult<R> {
-        cx.call_val(Val::Function(self.r), args)
+        cx.call_val(Val::Function(self.r), args, false)
+    }
+
+    /// Like [`Function::call`], but a runtime error's message carries a
+    /// `debug.traceback`-style stack trace, as `lua.c` reports errors.
+    pub fn call_traced<'x, A: IntoValues<'x>, R: FromValues<'x>>(
+        self,
+        cx: &mut Scope<'x>,
+        args: A,
+    ) -> LuaResult<R> {
+        cx.call_val(Val::Function(self.r), args, true)
     }
 
     /// The function's environment table (`getfenv`).

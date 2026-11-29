@@ -9,7 +9,8 @@ use std::env;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process;
 
-use rilua::{Function, Lua, LuaApiMut, LuaError, StdLib, Val};
+use rilua::scope::{Function, Scope, Value, Variadic};
+use rilua::{Lua, LuaError, LuaResult, StdLib};
 
 // ---------------------------------------------------------------------------
 // SIGINT handling — raw FFI, no libc crate
@@ -346,17 +347,13 @@ fn run_args(lua: &mut Lua, argv: &[String], script_idx: usize, progname: Option<
                     i += 1;
                     &argv[i]
                 };
-                match lua.load_bytes(chunk.as_bytes(), "=(command line)") {
-                    Ok(func) => {
-                        if let Err(e) = lua.call_function_traced(&func, &[]) {
-                            report(progname, &e);
-                            return true;
-                        }
-                    }
-                    Err(e) => {
-                        report(progname, &e);
-                        return true;
-                    }
+                let result = lua.scope(|cx| {
+                    let func = cx.load(chunk, "=(command line)")?;
+                    func.call_traced::<_, ()>(cx, ())
+                });
+                if let Err(e) = result {
+                    report(progname, &e);
+                    return true;
                 }
             }
             b'l' => {
@@ -381,13 +378,19 @@ fn run_args(lua: &mut Lua, argv: &[String], script_idx: usize, progname: Option<
 
 /// Loads a library via `require(name)`. Matches PUC-Rio's `dolibrary()`.
 fn do_library(lua: &mut Lua, name: &str, progname: Option<&str>) -> Result<(), ()> {
-    let Ok(require_fn) = lua.global::<Function>("require") else {
-        l_message(progname, "require not available");
-        return Err(());
-    };
-    let name_val = lua.create_string(name.as_bytes());
-    match lua.call_function(&require_fn, &[name_val]) {
-        Ok(_) => Ok(()),
+    let result = lua.scope(|cx| {
+        let Some(require) = global_function(cx, "require")? else {
+            return Ok(false);
+        };
+        require.call::<_, ()>(cx, name)?;
+        Ok(true)
+    });
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            l_message(progname, "require not available");
+            Err(())
+        }
         Err(e) => {
             report(progname, &e);
             Err(())
@@ -395,12 +398,18 @@ fn do_library(lua: &mut Lua, name: &str, progname: Option<&str>) -> Result<(), (
     }
 }
 
+/// Reads a global that should be a function; `None` if it is not one.
+fn global_function<'s>(cx: &mut Scope<'s>, name: &str) -> LuaResult<Option<Function<'s>>> {
+    let v: Value<'s> = cx.globals().get(cx, name)?;
+    Ok(v.to::<Function<'s>>(cx).ok())
+}
+
 // ---------------------------------------------------------------------------
 // arg table construction (matches PUC-Rio getargs)
 // ---------------------------------------------------------------------------
 
-/// Builds the `arg` table and returns the script arguments as a Vec
-/// for passing to the loaded script function.
+/// Builds the `arg` table and returns the script arguments for the
+/// loaded script function.
 ///
 /// Given `argv = [rilua, -e, code, -l, lib, script.lua, arg1, arg2]`
 /// and `script_idx = 5`:
@@ -414,27 +423,26 @@ fn do_library(lua: &mut Lua, name: &str, progname: Option<&str>) -> Result<(), (
 /// arg[1]  = "arg1"
 /// arg[2]  = "arg2"
 /// ```
-fn build_arg_table(lua: &mut Lua, argv: &[String], script_idx: usize) -> Vec<Val> {
-    let arg_table = lua.create_table();
+fn build_arg_table<'s>(
+    cx: &mut Scope<'s>,
+    argv: &[String],
+    script_idx: usize,
+) -> LuaResult<Variadic<'s>> {
+    let arg_table = cx.create_table();
 
     // Fill all entries: arg[i - script_idx] = argv[i].
     for (i, a) in argv.iter().enumerate() {
-        let key = Val::Num((i as f64) - (script_idx as f64));
-        let value = lua.create_string(a.as_bytes());
-        // Ignore errors here (table_raw_set cannot really fail for valid keys).
-        let _ = lua.table_raw_set(&arg_table, key, value);
+        let key = (i as f64) - (script_idx as f64);
+        arg_table.raw_set(cx, key, a.as_str())?;
     }
+    cx.globals().raw_set(cx, "arg", arg_table)?;
 
-    // Set as global "arg".
-    let _ = lua.set_global("arg", Val::Table(arg_table.gc_ref()));
-
-    // Collect script arguments (argv[script_idx+1..]) as Val for the function call.
+    // Script arguments (argv[script_idx+1..]) for the function call.
     let mut script_args = Vec::new();
     for a in argv.iter().skip(script_idx + 1) {
-        script_args.push(lua.create_string(a.as_bytes()));
+        script_args.push(cx.create_string(a).to_value());
     }
-
-    script_args
+    Ok(Variadic(script_args))
 }
 
 // ---------------------------------------------------------------------------
@@ -447,32 +455,26 @@ fn handle_script(
     script_idx: usize,
     progname: Option<&str>,
 ) -> bool {
-    let script_args = build_arg_table(lua, argv, script_idx);
-
     let fname = &argv[script_idx];
-
     // "-" means stdin, unless preceded by "--".
-    let load_result = if fname == "-" && (script_idx == 0 || argv[script_idx - 1] != "--") {
-        lua.load_file(None)
+    let path = if fname == "-" && (script_idx == 0 || argv[script_idx - 1] != "--") {
+        None
     } else {
-        lua.load_file(Some(fname))
+        Some(fname.as_str())
     };
 
-    let func = match load_result {
-        Ok(f) => f,
-        Err(e) => {
-            report(progname, &e);
-            return true;
-        }
-    };
-
-    with_sigint(|| match lua.call_function_traced(&func, &script_args) {
-        Ok(_) => false,
+    let result = lua.scope(|cx| {
+        let script_args = build_arg_table(cx, argv, script_idx)?;
+        let func = cx.load_file(path)?;
+        with_sigint(|| func.call_traced::<_, ()>(cx, script_args))
+    });
+    match result {
+        Ok(()) => false,
         Err(e) => {
             report(progname, &e);
             true
         }
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -499,46 +501,37 @@ fn dotty(lua: &mut Lua) {
             input = format!("return {}", &input[1..]);
         }
 
-        // Try to load, with multiline continuation for incomplete chunks.
-        let func = loop {
-            match lua.load_bytes(input.as_bytes(), "=stdin") {
-                Ok(f) => break Some(f),
-                Err(e) => {
-                    if is_incomplete(&e) {
+        let result = lua.scope(|cx| {
+            // Try to load, with multiline continuation for incomplete chunks.
+            let func = loop {
+                match cx.load(input.as_bytes(), "=stdin") {
+                    Ok(f) => break f,
+                    Err(e) if is_incomplete(&e) => {
                         // Print continuation prompt and read more.
-                        let prompt2 = get_prompt(lua, false);
+                        let prompt2 = prompt_in(cx, false);
                         print!("{prompt2}");
                         let _ = io::stdout().flush();
-
                         match read_line(&stdin) {
                             Some(line) => {
                                 input.push('\n');
                                 input.push_str(&line);
                             }
-                            None => break None,
+                            None => return Ok(()),
                         }
-                    } else {
-                        // Real syntax error.
-                        report(None, &e);
-                        break None;
                     }
+                    // Real syntax error.
+                    Err(e) => return Err(e),
                 }
+            };
+            // Execute the loaded chunk and print any results.
+            let results: Variadic<'_> = with_sigint(|| func.call_traced(cx, ()))?;
+            if !results.0.is_empty() {
+                print_results(cx, results);
             }
-        };
-
-        // Execute the loaded chunk.
-        if let Some(func) = func {
-            with_sigint(|| match lua.call_function_traced(&func, &[]) {
-                Ok(results) => {
-                    if !results.is_empty() {
-                        // Print results via print().
-                        print_results(lua, &results);
-                    }
-                }
-                Err(e) => {
-                    report(None, &e);
-                }
-            });
+            Ok(())
+        });
+        if let Err(e) = result {
+            report(None, &e);
         }
     }
 
@@ -548,13 +541,20 @@ fn dotty(lua: &mut Lua) {
 
 /// Gets the prompt string from `_PROMPT` or `_PROMPT2` global.
 fn get_prompt(lua: &mut Lua, first_line: bool) -> String {
-    let global_name = if first_line { "_PROMPT" } else { "_PROMPT2" };
-    let default = if first_line { "> " } else { ">> " };
+    lua.scope(|cx| Ok(prompt_in(cx, first_line)))
+        .unwrap_or_else(|_| default_prompt(first_line).to_string())
+}
 
-    match lua.global::<Option<String>>(global_name) {
+fn prompt_in(cx: &mut Scope<'_>, first_line: bool) -> String {
+    let global_name = if first_line { "_PROMPT" } else { "_PROMPT2" };
+    match cx.globals().get::<_, Option<String>>(cx, global_name) {
         Ok(Some(s)) => s,
-        _ => default.to_string(),
+        _ => default_prompt(first_line).to_string(),
     }
+}
+
+const fn default_prompt(first_line: bool) -> &'static str {
+    if first_line { "> " } else { ">> " }
 }
 
 /// Reads a line from stdin, stripping the trailing newline.
@@ -577,11 +577,11 @@ fn read_line(stdin: &io::Stdin) -> Option<String> {
 }
 
 /// Calls `print(...)` with the given results.
-fn print_results(lua: &mut Lua, results: &[Val]) {
-    let Ok(print_fn) = lua.global::<Function>("print") else {
+fn print_results(cx: &mut Scope<'_>, results: Variadic<'_>) {
+    let Ok(Some(print_fn)) = global_function(cx, "print") else {
         return;
     };
-    if let Err(e) = lua.call_function(&print_fn, results) {
+    if let Err(e) = print_fn.call::<_, ()>(cx, results) {
         let msg = format!("error calling 'print' ({e})");
         l_message(None, &msg);
     }
@@ -643,17 +643,13 @@ fn main() {
             dotty(&mut lua);
         } else {
             // Execute stdin as a file.
-            match lua.load_file(None) {
-                Ok(func) => {
-                    if let Err(e) = with_sigint(|| lua.call_function_traced(&func, &[])) {
-                        report(progname, &e);
-                        process::exit(1);
-                    }
-                }
-                Err(e) => {
-                    report(progname, &e);
-                    process::exit(1);
-                }
+            let result = lua.scope(|cx| {
+                let func = cx.load_file(None)?;
+                with_sigint(|| func.call_traced::<_, ()>(cx, ()))
+            });
+            if let Err(e) = result {
+                report(progname, &e);
+                process::exit(1);
             }
         }
     }
