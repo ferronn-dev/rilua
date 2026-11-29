@@ -411,9 +411,84 @@ fn main() -> rilua::LuaResult<()> {
 ```
 
 The `RustFn` type is `fn(&mut LuaState) -> LuaResult<u32>`. It takes
-a function pointer, not a closure. For stateful native functions, use
-RustClosure upvalues (see [future-api.md](future-api.md) for a
-planned closure-based alternative).
+a function pointer, not a closure. For native functions that capture
+state or use typed arguments, see [Scoped Handles](#scoped-handles).
+
+## Scoped Handles
+
+The `rilua::scope` module is a second way to reach the heap from Rust,
+and the one to prefer for new code. The handle types above and the
+stack API each cover half of the problem: the handles are typed but do
+not keep their object alive, and the stack keeps values alive but is
+untyped. A scoped handle is both.
+
+| | Rooted by | Lifetime |
+|---|---|---|
+| `Table<'s>`, `Function<'s>`, `LuaStr<'s>`, `Userdata<'s>`, `Thread<'s>`, `Value<'s>` | the enclosing `Scope` | cannot escape the scope (checked by the compiler) |
+| `Global<T>` | itself | until the last clone is dropped |
+
+Mirrored at [`examples/scoped_function.rs`](../../examples/scoped_function.rs).
+
+```rust
+use rilua::Lua;
+use rilua::scope::{Function, Global, Table};
+
+fn main() -> rilua::LuaResult<()> {
+    let mut lua = Lua::new()?;
+
+    // A native function that captures Rust state and calls back into Lua.
+    let greeting = String::from("Hello");
+    let config: Global<Table<'static>> = lua.scope(|cx| {
+        let greet = cx.create_function(move |cx| {
+            let (name, decorate): (String, Option<Function<'_>>) = cx.args()?;
+            let mut text = format!("{greeting}, {name}!");
+            if let Some(f) = decorate {
+                // A plain recursive call; the GC may run inside it.
+                text = f.call(cx, text)?;
+            }
+            Ok(cx.ret(text))
+        });
+        cx.globals().set(cx, "greet", greet)?;
+
+        // State that outlives this scope.
+        let config = cx.create_table();
+        config.set(cx, "volume", 11)?;
+        Ok(Global::new(cx, config))
+    })?;
+
+    lua.exec("print(greet('Lua', string.upper))")?; // HELLO, LUA!
+
+    let volume: f64 = lua.scope(|cx| config.get(cx).get(cx, "volume"))?;
+    println!("volume = {volume}"); // volume = 11
+    Ok(())
+}
+```
+
+**How rooting works.** The GC keeps an API root area
+(`GcState::api_roots`). Creating a handle pushes its value there, and
+a scope truncates the area back when it ends, so a nested
+`cx.scope(...)` bounds growth inside loops. Arguments of a native call
+are already rooted by the caller's frame and cost only a type check.
+`Global`s are tracked through weak references, so dropping one needs
+no access to the state. Both are marked at the start of a cycle and
+again in the atomic phase, because handles created during propagation
+are not covered by a barrier.
+
+**Native functions.** `Scope::create_function` accepts any
+`Fn(&mut Scope) -> LuaResult<Rets>` closure. Arguments follow PUC-Rio's
+`luaL_check*` rules and error messages (the conversion table is in the
+`FromArg` rustdoc). Errors get the `luaL_error` position prefix, and
+yielding across the call fails as it does for a C function. The VM
+calls these closures through a trampoline `RustFn`, so the existing
+call path is unchanged.
+
+**Barriers.** Handle methods are the only way to mutate the heap
+through this API, and each applies the matching barrier
+(`Gc::set_closure_env`, `Gc::set_userdata_metatable`,
+`Gc::set_table_metatable`, `barrier_back`). `setfenv`,
+`debug.setfenv` and `debug.setmetatable` use the same helpers.
+
+Measured costs are in [performance.md](performance.md#scoped-handles).
 
 ## Internal Stack Model
 

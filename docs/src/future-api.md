@@ -1,28 +1,11 @@
 # Future API Enhancements
 
 Planned ergonomic improvements for the rilua embedding API. These are
-not yet implemented. See `docs/api.md` for the current API.
+not yet implemented. See [api.md](api.md) for the current API.
 
-## Closure-Based Function Creation
-
-Currently, native functions must be declared as `fn` pointers
-(`fn(&mut LuaState) -> LuaResult<u32>`). This prevents capturing
-state. A closure-based API would allow registering Rust closures
-directly:
-
-```text
-impl Lua {
-    /// Create a Lua-callable function from a Rust closure.
-    pub fn create_function<F>(&mut self, func: F) -> LuaResult<Function>
-    where
-        F: Fn(&mut Lua) -> LuaResult<u32> + 'static,
-    { ... }
-}
-```
-
-This requires storing a `Box<dyn Fn>` inside the closure rather than
-a bare function pointer. The current `RustClosure` struct uses upvalue
-slots for state, which works but is less ergonomic for embedders.
+Closure-based function creation, typed table access, typed calls and
+argument helpers are implemented by scoped handles; see
+[api.md](api.md#scoped-handles). The sections below cover what remains.
 
 ## Trait-Based Call and Resume
 
@@ -110,42 +93,6 @@ impl<T: IntoLua> IntoLua for Option<T> { ... }
 impl<T: FromLua> FromLua for Option<T> { ... }
 ```
 
-## Trait-Based Table Access
-
-Table handles currently only support raw access with `Val` keys.
-Trait-based accessors would add type conversion and metamethod support:
-
-```text
-impl Table {
-    /// Get with metamethods and type conversion.
-    pub fn get<K: IntoLua, V: FromLua>(
-        &self, lua: &mut Lua, key: K,
-    ) -> LuaResult<V> { ... }
-
-    /// Set with metamethods and type conversion.
-    pub fn set<K: IntoLua, V: IntoLua>(
-        &self, lua: &mut Lua, key: K, value: V,
-    ) -> LuaResult<()> { ... }
-
-    /// Length with `__len` metamethod.
-    pub fn len(&self, lua: &mut Lua) -> LuaResult<i64> { ... }
-
-    /// Iterate key-value pairs (wraps `next()`).
-    pub fn pairs<K: FromLua, V: FromLua>(
-        &self, lua: &mut Lua,
-    ) -> TablePairs<K, V> { ... }
-
-    /// Get the next key-value pair after `key`.
-    pub fn next<K: IntoLua, NK: FromLua, NV: FromLua>(
-        &self, lua: &mut Lua, key: K,
-    ) -> LuaResult<Option<(NK, NV)>> { ... }
-}
-```
-
-Note: the current raw methods take `&LuaState`. The trait-based
-versions would take `&mut Lua` to support string interning and
-metamethod dispatch.
-
 ## UserData Trait
 
 The current userdata system uses `Box<dyn Any>` with manual metatable
@@ -193,38 +140,7 @@ impl UserData for Player {
 }
 ```
 
-This depends on closure-based function creation and tuple multi-value
-conversions.
-
-## Native Function Helpers
-
-Currently, native functions interact with the stack directly via
-`LuaState` methods (`check_number`, `check_string`, etc.). Higher-level
-helpers on `Lua` would provide trait-based argument extraction:
-
-```text
-impl Lua {
-    /// Get argument at 1-based index, converting via FromLua.
-    /// Raises an argument error if the value is missing or wrong type.
-    pub fn check_arg<V: FromLua>(&self, index: u32) -> LuaResult<V> { ... }
-
-    /// Push a return value onto the stack, converting via IntoLua.
-    pub fn push<V: IntoLua>(&mut self, value: V) -> LuaResult<()> { ... }
-}
-```
-
-This would enable:
-
-```text
-lua.register_function("greet", |lua| {
-    let name: String = lua.check_arg(1)?;
-    lua.push(format!("Hello, {name}!"))?;
-    Ok(1)
-});
-```
-
-Note: this also depends on closure-based function creation to accept
-a closure that captures `&mut Lua` instead of `&mut LuaState`.
+This depends on tuple multi-value conversions.
 
 ## Priority
 
@@ -234,12 +150,8 @@ after the PUC-Rio test suite passes (Phase 9e).
 
 Suggested implementation order:
 
-1. Container conversions (`Vec<T>`, `HashMap`, `Option<T>`) --
-   standalone, no dependencies
-2. Tuple `IntoLuaMulti` / `FromLuaMulti` -- standalone, enables
-   later items
-3. Trait-based table access (`Table::get<K,V>`, `Table::set<K,V>`)
-4. Closure-based function creation (`create_function`)
-5. Trait-based call/resume (`Lua::call<A,R>`, `Thread::resume<A,R>`)
-6. Native function helpers (`check_arg`, `push`)
-7. UserData trait (depends on 2, 4, 5)
+1. Container conversions (`Vec<T>`, `HashMap`) -- standalone
+2. Tuple `IntoLuaMulti` / `FromLuaMulti` -- standalone
+3. Trait-based resume and protected calls (`Thread::resume<A,R>`,
+   `pcall`)
+4. UserData trait (depends on 2 and 3)

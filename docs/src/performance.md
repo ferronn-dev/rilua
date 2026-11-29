@@ -231,6 +231,34 @@ cargo bench
 Results go to `target/criterion/`. Use `--save-baseline` and
 `--baseline` flags to compare across changes.
 
+### Scoped Handles
+
+`cargo bench --bench scope` compares stack-style `RustFn` natives with
+scoped natives (`rilua::scope`). `native_call` rows are a Lua loop of
+10,000 calls; `host_api` rows are 1,000 operations from Rust.
+Measured on the development container (2026-11, Criterion medians).
+
+| Benchmark | Stack-style | Scoped | Change |
+|---|---|---|---|
+| `native_call/add` (two numbers) | 470 µs | 506 µs | +8% |
+| `native_call/table_arg` | 419 µs | 437 µs | +4% |
+| `native_call/string_arg` (64 bytes) | 501 µs | 421 µs | -16% |
+| `native_call/new_table` | 1.47 ms | 1.19 ms | -19% |
+| `native_call/callback` (call back into Lua) | 745 µs | 820 µs | +10% |
+| `host_api/raw_set_get_1k` (old handles vs scoped) | 8.8 µs | 10.7 µs | +22% |
+
+- The per-call overhead (3-8 ns) is the trampoline lookup of the boxed
+  closure and its reference count. With the `send` feature the count
+  is atomic and `add` is +17%.
+- String arguments are faster because `LuaStr` borrows the bytes
+  instead of copying them (`check_string` returns a `Vec<u8>`).
+- The old handles are faster from the host because they do not root
+  anything, which is also why they can dangle after a collection.
+- Marking 10,000 `Global`s takes the same time as marking 10,000
+  tables held by a Lua table (163 µs vs 165 µs per full collection).
+- The existing `RustFn` path is unchanged: builtin-call loops and the
+  PUC-Rio suite measure the same as before within noise.
+
 ### PUC-Rio Full Suite Benchmark
 
 The primary wall-clock benchmark:
