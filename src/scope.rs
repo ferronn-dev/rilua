@@ -90,7 +90,9 @@ type TableObj = crate::vm::table::Table;
 /// through a scope are rooted until the scope ends.
 pub struct Scope<'s> {
     state: &'s mut LuaState,
-    /// Length of the API root area when this scope began.
+    /// Length of the API root area before this scope's first root, or
+    /// [`NO_ROOTS`] while it has rooted nothing. Set lazily so that a
+    /// call which roots nothing never touches the root area.
     root_mark: usize,
     /// First argument slot of the native call frame (host scopes: unused).
     base: usize,
@@ -103,18 +105,26 @@ pub struct Scope<'s> {
     _brand: PhantomData<fn(&'s ()) -> &'s ()>,
 }
 
+/// `Scope::root_mark` value of a scope that has rooted nothing.
+const NO_ROOTS: usize = usize::MAX;
+
 impl Drop for Scope<'_> {
+    #[inline]
     fn drop(&mut self) {
-        self.state.gc.gc_state.api_roots.truncate(self.root_mark);
+        // Scopes nest, and each one truncates on exit, so everything above
+        // the mark belongs to this scope.
+        if self.root_mark != NO_ROOTS {
+            self.state.gc.gc_state.api_roots.truncate(self.root_mark);
+        }
     }
 }
 
 impl<'s> Scope<'s> {
+    #[inline]
     fn new(state: &'s mut LuaState, base: usize, nargs: usize, host: bool) -> Self {
-        let root_mark = state.gc.gc_state.api_roots.len();
         Self {
             state,
-            root_mark,
+            root_mark: NO_ROOTS,
             base,
             nargs,
             host,
@@ -159,13 +169,21 @@ impl<'s> Scope<'s> {
     /// Number of values currently rooted by this scope (not counting
     /// enclosing scopes).
     pub fn rooted_count(&self) -> usize {
-        self.state.gc.gc_state.api_roots.len() - self.root_mark
+        if self.root_mark == NO_ROOTS {
+            0
+        } else {
+            self.state.gc.gc_state.api_roots.len() - self.root_mark
+        }
     }
 
     #[inline]
     fn root(&mut self, val: Val) {
         if is_collectable(val) {
-            self.state.gc.gc_state.api_roots.push(val);
+            let roots = &mut self.state.gc.gc_state.api_roots;
+            if self.root_mark == NO_ROOTS {
+                self.root_mark = roots.len();
+            }
+            roots.push(val);
         }
     }
 
@@ -343,10 +361,8 @@ impl<'s> Scope<'s> {
     /// stay rooted), so build the results last, as with `lua_push*`
     /// before `return n`.
     pub fn ret<R: IntoValues<'s>>(&mut self, values: R) -> Rets<'s> {
-        let start = self.state.top;
-        values.push_into(self);
         Rets {
-            n: (self.state.top - start) as u32,
+            n: values.push_into(self),
             _s: PhantomData,
         }
     }
@@ -354,19 +370,26 @@ impl<'s> Scope<'s> {
     /// Raw value of argument `n` (1-based), or `None` if absent.
     #[inline]
     fn arg_val(&self, n: usize) -> Option<Val> {
-        if n >= 1 && n <= self.nargs {
-            Some(self.state.stack_get(self.base + n - 1))
+        // One comparison covers `1 <= n <= nargs` (n = 0 wraps around).
+        // The arguments lie below `top`, inside the stack, so `get`
+        // succeeds whenever the comparison does.
+        if n.wrapping_sub(1) < self.nargs {
+            self.state.stack.get(self.base + n - 1).copied()
         } else {
             None
         }
     }
 
     /// `luaL_argerror`: `bad argument #n to 'name' (msg)`.
+    #[cold]
+    #[inline(never)]
     fn arg_error(&self, n: usize, msg: &str) -> LuaError {
         self.state.arg_error(n, msg)
     }
 
     /// `luaL_typerror`: `bad argument #n to 'name' (T expected, got U)`.
+    #[cold]
+    #[inline(never)]
     fn type_error(&self, n: usize, expected: &str) -> LuaError {
         let actual = self.arg_val(n).map_or("no value", Val::type_name);
         self.arg_error(n, &format!("{expected} expected, got {actual}"))
@@ -388,7 +411,12 @@ impl<'s> Scope<'s> {
         traced: bool,
     ) -> LuaResult<R> {
         let func_idx = self.state.top;
-        let (save_base, save_ci) = (self.state.base, self.state.ci);
+        // Only a host scope restores frames itself (see the error branch).
+        let (save_base, save_ci) = if self.host {
+            (self.state.base, self.state.ci)
+        } else {
+            (0, 0)
+        };
         self.state.push(func);
         args.push_into(self);
         let st = &mut *self.state;
@@ -411,7 +439,10 @@ impl<'s> Scope<'s> {
                 // Results stay on the stack (rooted) during conversion.
                 let r = R::from_stack(self, first, n);
                 self.state.top = func_idx;
-                self.state.base = save_base;
+                // `poscall` already restored `base` for a native frame.
+                if self.host {
+                    self.state.base = save_base;
+                }
                 r
             }
             Err(e) => {
@@ -444,7 +475,8 @@ impl<'s> Scope<'s> {
     #[inline]
     fn result_at(&self, first: usize, n: usize, i: usize) -> Val {
         if i < n {
-            self.state.stack_get(first + i)
+            // Results lie below `top`, inside the stack.
+            self.state.stack.get(first + i).copied().unwrap_or(Val::Nil)
         } else {
             Val::Nil
         }
@@ -537,11 +569,12 @@ fn call_native<F>(state: &mut LuaState, f: &F) -> LuaResult<u32>
 where
     F: for<'f> Fn(&mut Scope<'f>) -> LuaResult<Rets<'f>>,
 {
+    // `precall` set `base` to the first argument and `top` past the last.
     let base = state.base;
-    let nargs = state.top.saturating_sub(base);
+    let nargs = state.top - base;
     let mut cx = Scope::new(state, base, nargs, false);
     // `Scope::ret` already pushed the results onto the frame.
-    Ok(f(&mut cx)?.n)
+    f(&mut cx).map(|r| r.n)
 }
 
 #[inline]
@@ -1157,28 +1190,34 @@ impl<'s, T: IntoValue<'s>> IntoValue<'s> for Option<T> {
 /// Converts a Rust value into a list of Lua values (call arguments or
 /// native-function results).
 pub trait IntoValues<'s> {
-    /// Pushes the converted values onto the Lua stack.
-    fn push_into(self, cx: &mut Scope<'s>);
+    /// Pushes the converted values onto the Lua stack and returns how
+    /// many were pushed.
+    fn push_into(self, cx: &mut Scope<'s>) -> u32;
 }
 
 impl<'s, T: IntoValue<'s>> IntoValues<'s> for T {
     #[inline]
-    fn push_into(self, cx: &mut Scope<'s>) {
+    fn push_into(self, cx: &mut Scope<'s>) -> u32 {
         let v = self.into_val(cx);
         cx.state.push(v);
+        1
     }
 }
 
 impl<'s> IntoValues<'s> for () {
     #[inline]
-    fn push_into(self, _cx: &mut Scope<'s>) {}
+    fn push_into(self, _cx: &mut Scope<'s>) -> u32 {
+        0
+    }
 }
 
 impl<'s> IntoValues<'s> for Variadic<'_> {
-    fn push_into(self, cx: &mut Scope<'s>) {
+    fn push_into(self, cx: &mut Scope<'s>) -> u32 {
+        let n = self.0.len() as u32;
         for v in self.0 {
             cx.state.push(v.v);
         }
+        n
     }
 }
 
@@ -1187,9 +1226,9 @@ macro_rules! into_values_tuple {
         impl<'s, $($t: IntoValues<'s>),+> IntoValues<'s> for ($($t,)+) {
             #[allow(non_snake_case)]
             #[inline]
-            fn push_into(self, cx: &mut Scope<'s>) {
+            fn push_into(self, cx: &mut Scope<'s>) -> u32 {
                 let ($($t,)+) = self;
-                $($t.push_into(cx);)+
+                0 $(+ $t.push_into(cx))+
             }
         }
     };
@@ -1276,8 +1315,18 @@ fn to_bytes(cx: &Scope<'_>, v: Val) -> Option<Vec<u8>> {
 impl<'s> FromValue<'s> for f64 {
     #[inline]
     fn from_value(cx: &mut Scope<'s>, v: Val) -> LuaResult<Self> {
-        to_number(cx, v).ok_or_else(|| conversion_error("number", v))
+        match v {
+            Val::Num(x) => Ok(x),
+            other => number_value_slow(cx, other),
+        }
     }
+}
+
+/// Non-number path of a number conversion: string coercion or an error.
+#[cold]
+#[inline(never)]
+fn number_value_slow(cx: &Scope<'_>, v: Val) -> LuaResult<f64> {
+    to_number(cx, v).ok_or_else(|| conversion_error("number", v))
 }
 
 macro_rules! from_value_int {
@@ -1337,8 +1386,9 @@ pub trait FromValues<'s>: Sized {
 impl<'s, T: FromValue<'s>> FromValues<'s> for T {
     const WANTED: i32 = 1;
     #[inline]
-    fn from_stack(cx: &mut Scope<'s>, first: usize, n: usize) -> LuaResult<Self> {
-        let v = cx.result_at(first, n, 0);
+    fn from_stack(cx: &mut Scope<'s>, first: usize, _n: usize) -> LuaResult<Self> {
+        // A fixed result count is always met: `poscall` pads with nil.
+        let v = cx.state.stack.get(first).copied().unwrap_or(Val::Nil);
         T::from_value(cx, v)
     }
 }
@@ -1369,9 +1419,10 @@ macro_rules! from_values_tuple {
     ($($t:ident: $i:tt),+) => {
         impl<'s, $($t: FromValue<'s>),+> FromValues<'s> for ($($t,)+) {
             const WANTED: i32 = [$($i),+].len() as i32;
-            fn from_stack(cx: &mut Scope<'s>, first: usize, n: usize) -> LuaResult<Self> {
+            fn from_stack(cx: &mut Scope<'s>, first: usize, _n: usize) -> LuaResult<Self> {
+                // A fixed result count is always met: `poscall` pads with nil.
                 Ok(($({
-                    let v = cx.result_at(first, n, $i);
+                    let v = cx.state.stack.get(first + $i).copied().unwrap_or(Val::Nil);
                     $t::from_value(cx, v)?
                 },)+))
             }
@@ -1416,10 +1467,19 @@ pub trait FromArg<'s>: Sized {
 impl<'s> FromArg<'s> for f64 {
     #[inline]
     fn from_arg(cx: &mut Scope<'s>, n: usize) -> LuaResult<Self> {
-        cx.arg_val(n)
-            .and_then(|v| to_number(cx, v))
-            .ok_or_else(|| cx.type_error(n, "number"))
+        match cx.arg_val(n) {
+            Some(Val::Num(x)) => Ok(x),
+            other => number_arg_slow(cx, n, other),
+        }
     }
+}
+
+/// Non-number path of a number argument: string coercion or an error.
+#[cold]
+#[inline(never)]
+fn number_arg_slow(cx: &Scope<'_>, n: usize, v: Option<Val>) -> LuaResult<f64> {
+    v.and_then(|v| to_number(cx, v))
+        .ok_or_else(|| cx.type_error(n, "number"))
 }
 
 macro_rules! from_arg_int {
