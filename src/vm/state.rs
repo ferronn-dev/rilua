@@ -622,6 +622,7 @@ impl LuaState {
     }
 
     /// Pushes a value onto the stack at `top` and increments `top`.
+    #[inline]
     pub fn push(&mut self, val: Val) {
         if self.top >= self.stack.len() {
             self.stack.resize(self.top + 1, Val::Nil);

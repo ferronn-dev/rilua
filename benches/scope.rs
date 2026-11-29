@@ -100,6 +100,55 @@ fn register_stack(lua: &mut Lua) {
     lua.register_function("apply", stack_apply).unwrap();
 }
 
+fn static_add<'s>(cx: &mut rilua::scope::Scope<'s>) -> LuaResult<rilua::scope::Rets<'s>> {
+    let (a, b): (f64, f64) = cx.args()?;
+    Ok(cx.ret(a + b))
+}
+
+fn static_tlen<'s>(cx: &mut rilua::scope::Scope<'s>) -> LuaResult<rilua::scope::Rets<'s>> {
+    let t: STable<'_> = cx.arg(1)?;
+    let n = t.len(cx)?;
+    Ok(cx.ret(n))
+}
+
+fn static_slen<'s>(cx: &mut rilua::scope::Scope<'s>) -> LuaResult<rilua::scope::Rets<'s>> {
+    let s: LuaStr<'_> = cx.arg(1)?;
+    let n = s.as_bytes(cx).len();
+    Ok(cx.ret(n))
+}
+
+fn static_newt<'s>(cx: &mut rilua::scope::Scope<'s>) -> LuaResult<rilua::scope::Rets<'s>> {
+    let x: f64 = cx.arg(1)?;
+    let t = cx.create_table_with(1, 0);
+    t.raw_set(cx, 1, x)?;
+    Ok(cx.ret(t))
+}
+
+fn static_apply<'s>(cx: &mut rilua::scope::Scope<'s>) -> LuaResult<rilua::scope::Rets<'s>> {
+    let (f, x): (SFunction<'_>, f64) = cx.args()?;
+    let r: f64 = f.call(cx, x)?;
+    Ok(cx.ret(r + 1.0))
+}
+
+fn register_static(lua: &mut Lua) {
+    lua.scope(|cx| {
+        let g = cx.globals();
+        let fs = [
+            ("add", rilua::native!(static_add)),
+            ("tlen", rilua::native!(static_tlen)),
+            ("slen", rilua::native!(static_slen)),
+            ("newt", rilua::native!(static_newt)),
+            ("apply", rilua::native!(static_apply)),
+        ];
+        for (name, f) in fs {
+            let f = cx.create_static(f);
+            g.set(cx, name, f)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 fn register_scoped(lua: &mut Lua) {
     lua.scope(|cx| {
         let g = cx.globals();
@@ -164,8 +213,11 @@ const LOOPS: &[(&str, &str)] = &[
 fn bench_native_call(c: &mut Criterion) {
     let mut group = c.benchmark_group("native_call");
     for (name, body) in LOOPS {
-        let styles: [(&str, Register); 2] =
-            [("stack", register_stack), ("scoped", register_scoped)];
+        let styles: [(&str, Register); 3] = [
+            ("stack", register_stack),
+            ("scoped", register_scoped),
+            ("static", register_static),
+        ];
         for (style, register) in styles {
             let mut lua = Lua::new_with(StdLib::BASE | StdLib::STRING).unwrap();
             register(&mut lua);

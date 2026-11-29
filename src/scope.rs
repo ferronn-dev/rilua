@@ -240,6 +240,18 @@ impl<'s> Scope<'s> {
         self.create_native(native)
     }
 
+    /// Creates a Lua function from a [`StaticFn`] made by [`native!`].
+    ///
+    /// Unlike [`Scope::create_function`], no closure is boxed: the call
+    /// goes straight to a compiled entry point, at the cost of a
+    /// stack-style `RustFn`.
+    pub fn create_static(&mut self, f: StaticFn) -> Function<'s> {
+        let rc = RustClosure::new(f.entry, f.name);
+        let r = self.state.gc.alloc_closure(Closure::Rust(rc));
+        self.root(Val::Function(r));
+        Function::wrap(r)
+    }
+
     fn create_native(&mut self, native: NativeFn) -> Function<'s> {
         let mut rc = RustClosure::new(native_trampoline, "?");
         rc.native = Some(native);
@@ -349,7 +361,7 @@ impl<'s> Scope<'s> {
         self.state.push(func);
         args.push_into(self);
         let st = &mut *self.state;
-        match st.call_function(func_idx, LUA_MULTRET) {
+        match st.call_function(func_idx, R::WANTED) {
             Ok(()) => {
                 let first = func_idx;
                 let n = st.top - first;
@@ -405,7 +417,66 @@ fn native_trampoline(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
+/// A native function with no captured state, compiled to a static entry
+/// point. Build one with [`native!`] and register it with
+/// [`Scope::create_static`].
+#[derive(Clone, Copy)]
+pub struct StaticFn {
+    entry: crate::vm::closure::RustFn,
+    name: &'static str,
+}
+
+impl StaticFn {
+    #[doc(hidden)]
+    pub const fn __new(entry: crate::vm::closure::RustFn, name: &'static str) -> Self {
+        Self { entry, name }
+    }
+
+    /// The function's name, used in debug output.
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn __call_static<F>(state: &mut LuaState, f: F) -> LuaResult<u32>
+where
+    F: for<'f> Fn(&mut Scope<'f>) -> LuaResult<Rets<'f>>,
+{
+    call_native(state, &f)
+}
+
+/// Turns `fn(&mut Scope) -> LuaResult<Rets>` into a [`StaticFn`].
+///
+/// ```rust
+/// use rilua::scope::{Rets, Scope};
+/// use rilua::{Lua, LuaResult};
+///
+/// fn add<'s>(cx: &mut Scope<'s>) -> LuaResult<Rets<'s>> {
+///     let (a, b): (f64, f64) = cx.args()?;
+///     Ok(cx.ret(a + b))
+/// }
+///
+/// let mut lua = Lua::new().unwrap();
+/// lua.scope(|cx| {
+///     let f = cx.create_static(rilua::native!(add));
+///     cx.globals().set(cx, "add", f)
+/// })
+/// .unwrap();
+/// ```
+#[macro_export]
+macro_rules! native {
+    ($f:path) => {{
+        fn __rilua_entry(state: &mut $crate::vm::state::LuaState) -> $crate::LuaResult<u32> {
+            $crate::scope::__call_static(state, $f)
+        }
+        $crate::scope::StaticFn::__new(__rilua_entry, stringify!($f))
+    }};
+}
+
 /// Entry point used by every scoped native function.
+#[inline]
 fn call_native<F>(state: &mut LuaState, f: &F) -> LuaResult<u32>
 where
     F: for<'f> Fn(&mut Scope<'f>) -> LuaResult<Rets<'f>>,
@@ -1118,6 +1189,7 @@ impl<'s> FromValue<'s> for Value<'s> {
 }
 
 /// Number conversion with `lua_tonumber` coercion of numeric strings.
+#[inline]
 fn to_number(cx: &Scope<'_>, v: Val) -> Option<f64> {
     match v {
         Val::Num(n) => Some(n),
@@ -1136,6 +1208,7 @@ fn to_bytes(cx: &Scope<'_>, v: Val) -> Option<Vec<u8>> {
 }
 
 impl<'s> FromValue<'s> for f64 {
+    #[inline]
     fn from_value(cx: &mut Scope<'s>, v: Val) -> LuaResult<Self> {
         to_number(cx, v).ok_or_else(|| conversion_error("number", v))
     }
@@ -1189,11 +1262,14 @@ impl<'s, T: FromValue<'s>> FromValue<'s> for Option<T> {
 /// Converts a list of Lua values (call results) into a Rust value.
 /// Missing values read as `nil`; extra values are ignored.
 pub trait FromValues<'s>: Sized {
+    /// Number of results to request from a call (`-1` for all).
+    const WANTED: i32;
     /// Converts the `n` values starting at stack index `first`.
     fn from_stack(cx: &mut Scope<'s>, first: usize, n: usize) -> LuaResult<Self>;
 }
 
 impl<'s, T: FromValue<'s>> FromValues<'s> for T {
+    const WANTED: i32 = 1;
     #[inline]
     fn from_stack(cx: &mut Scope<'s>, first: usize, n: usize) -> LuaResult<Self> {
         let v = cx.result_at(first, n, 0);
@@ -1202,6 +1278,7 @@ impl<'s, T: FromValue<'s>> FromValues<'s> for T {
 }
 
 impl<'s> FromValues<'s> for () {
+    const WANTED: i32 = 0;
     #[inline]
     fn from_stack(_cx: &mut Scope<'s>, _first: usize, _n: usize) -> LuaResult<Self> {
         Ok(())
@@ -1209,6 +1286,7 @@ impl<'s> FromValues<'s> for () {
 }
 
 impl<'s> FromValues<'s> for Variadic<'s> {
+    const WANTED: i32 = LUA_MULTRET;
     fn from_stack(cx: &mut Scope<'s>, first: usize, n: usize) -> LuaResult<Self> {
         Ok(Variadic(
             (0..n)
@@ -1224,6 +1302,7 @@ impl<'s> FromValues<'s> for Variadic<'s> {
 macro_rules! from_values_tuple {
     ($($t:ident: $i:tt),+) => {
         impl<'s, $($t: FromValue<'s>),+> FromValues<'s> for ($($t,)+) {
+            const WANTED: i32 = [$($i),+].len() as i32;
             fn from_stack(cx: &mut Scope<'s>, first: usize, n: usize) -> LuaResult<Self> {
                 Ok(($({
                     let v = cx.result_at(first, n, $i);
@@ -1269,6 +1348,7 @@ pub trait FromArg<'s>: Sized {
 }
 
 impl<'s> FromArg<'s> for f64 {
+    #[inline]
     fn from_arg(cx: &mut Scope<'s>, n: usize) -> LuaResult<Self> {
         cx.arg_val(n)
             .and_then(|v| to_number(cx, v))
