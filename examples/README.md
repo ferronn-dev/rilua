@@ -25,9 +25,9 @@ cargo run --example advanced_embedding
 Covers:
 
 - **Userdata with metatables**: A `Vec2` type with `__add`, `__mul`, `__len`, `__eq`, `__tostring` metamethods
-- **Rust function registration**: Native functions exposed as Lua globals
-- **Type conversions**: `IntoLua`/`FromLua` traits for i32, String, bool, f64, `Option<T>`
-- **Calling Lua from Rust**: `call_function` to invoke Lua functions and read table results
+- **Rust function registration**: static natives (`native!`) and closures (`create_function`)
+- **Type conversions**: `IntoValue`/`FromValue` for i32, String, bool, f64, `Option<T>`, tuples
+- **Calling Lua from Rust**: `Function::call` with typed arguments and results
 - **Coroutine interaction**: Creating and resuming coroutines from Rust
 - **Error handling**: Catching runtime errors, traced errors with stack traces
 

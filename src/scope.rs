@@ -259,7 +259,7 @@ impl<'s> Scope<'s> {
         self.create_native(native)
     }
 
-    /// Creates a Lua function from a [`StaticFn`] made by [`native!`].
+    /// Creates a Lua function from a [`StaticFn`] made by [`native!`](crate::native).
     ///
     /// Unlike [`Scope::create_function`], no closure is boxed: the call
     /// goes straight to a compiled entry point, at the cost of a
@@ -520,7 +520,7 @@ fn native_trampoline(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 /// A native function with no captured state, compiled to a static entry
-/// point. Build one with [`native!`] and register it with
+/// point. Build one with [`native!`](crate::native) and register it with
 /// [`Scope::create_static`].
 #[derive(Clone, Copy)]
 pub struct StaticFn {

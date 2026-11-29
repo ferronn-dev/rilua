@@ -59,10 +59,9 @@ Benefits of the AST phase:
 
 ```text
 src/
-  lib.rs              Public API (Lua struct, traits, types)
+  lib.rs              Public API (Lua struct, re-exports)
+  scope.rs            Scope, rooted handles, conversions, native functions
   error.rs            Error types (syntax, runtime, argument)
-  conversion.rs       IntoLua/FromLua trait implementations
-  handles.rs          Table/Function/Thread/AnyUserData handle types
   platform.rs         Centralized FFI declarations (raw extern "C")
   bin/
     rilua.rs          Standalone interpreter (matches lua.c)

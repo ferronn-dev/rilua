@@ -70,9 +70,9 @@ management, and API surface.
 - **Architecture**: FFI wrapper around C Lua. Memory-safe Rust API over
   unsafe C bindings. Trait-based type conversions (`IntoLua`, `FromLua`).
   Registry-based lifetime management. Scoped values. UserData trait.
-- **What we take**: Trait-based API design (`IntoLua`/`FromLua` pattern),
-  UserData trait approach, scope-based lifetime management, error type
-  design.
+- **What we take**: Trait-based conversions, UserData trait approach,
+  error type design. rilua's scopes root handles in the GC instead of
+  the registry (see [api.md](api.md)).
 - **Not applicable**: FFI wrapping (we implement from scratch), C Lua
   compilation, vendored builds.
 

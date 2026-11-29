@@ -170,38 +170,36 @@ Benchmark script and runner: `scripts/benchmark-implementations.sh`.
 
 ### rilua
 
-Trait-based API inspired by mlua's design:
+Scoped, rooted handles:
 
 ```text
-use rilua::vm::state::LuaState;
-use rilua::{Lua, LuaApiMut, LuaResult};
+use rilua::scope::{Rets, Scope};
+use rilua::{Lua, LuaResult};
+
+fn add<'s>(cx: &mut Scope<'s>) -> LuaResult<Rets<'s>> {
+    let (a, b): (f64, f64) = cx.args()?;
+    Ok(cx.ret(a + b))
+}
 
 let mut lua = Lua::new()?;
-lua.set_global("x", 42)?;
-let val: i32 = lua.global("x")?;
-
-// Register a Rust function -- function pointer, not a closure.
-fn add(state: &mut LuaState) -> LuaResult<u32> {
-    let a = state.check_number(1)?;
-    let b = state.check_number(2)?;
-    state.push_number(a + b);
-    Ok(1)
-}
-lua.register_function("add", add)?;
-
-// UserData
-lua.create_typed_userdata::<MyType>(value)?;
+lua.scope(|cx| {
+    let g = cx.globals();
+    g.set(cx, "x", 42)?;
+    let x: i32 = g.get(cx, "x")?;
+    let f = cx.create_static(rilua::native!(add));    // or create_function(closure)
+    g.set(cx, "add", f)
+})?;
 ```
 
 Key characteristics:
-- Handle types (`Table`, `Function`, `Thread`, `AnyUserData`) are
-  `Copy` -- they are u32 indices into GC arenas
-- `IntoLua` / `FromLua` traits for type conversion
-- `RustFn` is `fn(&mut LuaState) -> LuaResult<u32>` (push returns,
-  return count)
+- Handles (`Table<'s>`, `Function<'s>`, `Userdata<'s>`, ...) are `Copy`
+  arena indices branded with their scope; the scope roots them in the
+  GC and the compiler stops them from escaping it
+- `Global<T>` keeps a value alive across scopes
+- `FromArg` / `FromValue` / `IntoValue` traits for type conversion,
+  with PUC-Rio's argument-check messages
+- Native functions are static (`native!`) or capturing closures
 - GC control: `gc_collect()`, `gc_stop()`, `gc_step()`, etc.
-- No lifetime parameters on handles -- arena indices remain valid
-  until the Lua state is dropped or GC collects the object
 
 ### mlua
 
@@ -285,13 +283,13 @@ Key characteristics:
 
 | Feature | rilua | mlua | lua-rs |
 |---|---|---|---|
-| Function registration | `fn` pointers | Closures (captures) | Closures (captures) |
-| UserData | `create_typed_userdata` | `UserData` trait + derive | `LuaUserData` derive |
+| Function registration | `fn` items and closures | Closures (captures) | Closures (captures) |
+| UserData | `create_userdata` + metatable | `UserData` trait + derive | `LuaUserData` derive |
 | Async | No | Yes (`async` feature) | Yes (coroutine bridging) |
 | Serde | No | Yes (`serde` feature) | Yes (`serde` feature) |
-| Scoped borrows | No | Yes (`Scope`) | No |
+| Scoped borrows | Rooted scopes (handles, not borrowed Rust data) | Yes (`Scope`) | No |
 | Module authoring | No | Yes (proc macro) | No |
-| Handle model | Copy indices | Reference-counted | Value-based |
+| Handle model | Scope-rooted Copy indices | Reference-counted | Value-based |
 | Error type | `LuaError` enum | `mlua::Error` enum | `LuaError` / `LuaFullError` |
 | Dependencies | 0 | 7+ | 5 |
 | C compiler needed | No | Yes (vendored) or system Lua | No |
@@ -303,8 +301,8 @@ framework features mlua and lua-rs provide. The trade-off is fewer
 capabilities but zero external dependencies and no C toolchain
 requirement.
 
-lua-rs sits between rilua and mlua in API richness: it offers closures,
-async, derive macros, and Serde -- features rilua lacks -- but without
+lua-rs sits between rilua and mlua in API richness: it offers async,
+derive macros, and Serde -- features rilua lacks -- but without
 mlua's scoped borrows or module authoring support. Unlike mlua, it
 requires no C compiler but does require nightly Rust.
 
@@ -397,7 +395,6 @@ state and use `Send` to allow moving the state between threads.
 - **Lua 5.5**: latest language features (generational GC modes,
   bitwise ops, integers, `goto`, UTF-8 library)
 - **Closer-to-C performance**: ~1.2x PUC-Rio vs rilua's ~1.7x
-- **Closure-based function creation**: captures arbitrary state
 - **Async support**: coroutine-based async Rust function bridging
 - **Serde integration**: Lua to/from JSON
 - **UserData derive macro**: `#[derive(LuaUserData)]` with

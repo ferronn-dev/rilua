@@ -856,7 +856,7 @@ pub(crate) fn lua_loadstring(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 /// Reads a file for `luaL_loadfile`: the contents and chunk name, or the
-/// "cannot open <name>" message.
+/// `"cannot open <name>"` message.
 fn read_chunk_file(fname: Option<&[u8]>) -> Result<(Vec<u8>, String), String> {
     match fname {
         None => {

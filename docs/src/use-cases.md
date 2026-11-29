@@ -34,7 +34,7 @@ Lua interpreter for scripted content: boss encounters, quests, NPC
 behavior, world events. rilua can serve as an alternative to the
 bundled Lua or Eluna scripting engines. This requires:
 
-- The embedding API (`Lua::new()`, `register_function`, `UserData`)
+- The embedding API (`Lua::new()`, scoped handles, native functions)
 - Reliable error handling (scripts must not crash the server)
 - Controlled GC (server processes are long-lived)
 
@@ -82,7 +82,7 @@ API stubs are a separate layer.
 
 ### Embedded scripting for Rust applications
 
-The trait-based API (`IntoLua`/`FromLua`, `UserData`, `Function`)
+The scoped API (rooted handles, typed conversions, native closures)
 makes rilua usable as a general-purpose embedded scripting language
 for Rust programs. Use cases include:
 

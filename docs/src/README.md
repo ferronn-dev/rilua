@@ -14,10 +14,10 @@ in Rust.
 
 ## API
 
-1. [api.md](api.md) -- Public API: Lua struct, IntoLua/FromLua, handle
-   types, embedding examples
+1. [api.md](api.md) -- Public API: Lua struct, scopes and rooted
+   handles, conversions, native functions
 2. [future-api.md](future-api.md) -- Planned API enhancements:
-   closure-based functions, UserData trait, container conversions
+   coroutine methods, container conversions, UserData trait
 
 ## Implementation
 

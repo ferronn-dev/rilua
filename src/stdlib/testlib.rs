@@ -336,7 +336,7 @@ fn next_name<'a>(tokens: &mut &[&'a str]) -> &'a str {
 }
 
 /// Consume the next token as an index (PUC-Rio's `getindex_aux`).
-/// Handles G, E, R, U<n>, `.` (pop from stack), and plain integers.
+/// Handles G, E, R, `U<n>`, `.` (pop from stack), and plain integers.
 fn next_index(tokens: &mut &[&str], state: &mut LuaState) -> SpecialIndex {
     let tok = if tokens.is_empty() {
         "0"

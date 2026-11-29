@@ -2,169 +2,44 @@
 
 ## Decision
 
-**Rust-idiomatic, trait-based API inspired by mlua's design. Not a
-1:1 mirror of the Lua C API.**
+**One API: scoped, rooted handles (`rilua::scope`).** Every value Rust
+holds is typed and kept alive by the GC. The stack-based C-style API
+is internal to the VM and standard library.
 
 ## Overview
 
-PUC-Rio Lua exposes a stack-based C API where values are pushed and
-popped from a virtual stack. Code in C works well. Code in Rust lacks ergonomics. It lacks type
-safety, requires manual stack management,
-and does not use Rust's trait system. rilua uses traits for type
-conversion, methods for common operations, and the type system for
-safety instead.
+PUC-Rio's C API reaches the heap through a virtual stack: values are
+rooted while they sit on it, but they are untyped and addressed by
+index. rilua bridges Rust and Lua once instead of layering Rust types
+over that stack. A `Scope<'s>` owns a root area; handles created in it
+carry the brand `'s`, so the compiler rejects any handle that outlives
+its scope, and the GC treats every live handle as a root.
 
-See [future-api.md](future-api.md) for planned ergonomic improvements.
+See [future-api.md](future-api.md) for planned additions.
 
 ## Core Type: Lua
 
 ```text
-/// A Lua interpreter instance.
-///
-/// Owns the full VM state including value stack, call stack, GC heap,
-/// and global table. All interaction with Lua values goes through this
-/// struct.
-pub struct Lua {
-    // Internal state (not public)
-}
-
 impl Lua {
-    /// Create a new Lua state with all standard libraries loaded.
-    pub fn new() -> LuaResult<Self> { ... }
+    pub fn new() -> LuaResult<Self>;              // all standard libraries
+    pub fn new_empty() -> Self;                   // globals and registry only
+    pub fn new_with(libs: StdLib) -> LuaResult<Self>;
 
-    /// Create a new Lua state without any libraries.
-    pub fn new_empty() -> Self { ... }
+    pub fn exec(&mut self, source: &str) -> LuaResult<()>;          // "=(string)"
+    pub fn exec_bytes(&mut self, source: &[u8], name: &str) -> LuaResult<()>;
+    pub fn exec_file(&mut self, path: &str) -> LuaResult<()>;       // "@<path>"
 
-    /// Create a new Lua state with selected standard libraries.
-    ///
-    /// ```ignore
-    /// let lua = Lua::new_with(StdLib::BASE | StdLib::STRING)?;
-    /// ```
-    pub fn new_with(libs: StdLib) -> LuaResult<Self> { ... }
+    /// Runs `f` with a scope. Handles created inside stay rooted until
+    /// `f` returns.
+    pub fn scope<R>(&mut self, f: impl for<'s> FnOnce(&mut Scope<'s>) -> R) -> R;
 
-    // -- Execution --
-
-    /// Compile and execute a Lua source string.
-    /// Chunk name is set to `"=(string)"`.
-    pub fn exec(&mut self, source: &str) -> LuaResult<()> { ... }
-
-    /// Compile and execute Lua source bytes with a given chunk name.
-    /// Source is `&[u8]` because Lua files may contain arbitrary bytes.
-    pub fn exec_bytes(
-        &mut self, source: &[u8], name: &str,
-    ) -> LuaResult<()> { ... }
-
-    /// Read a file and execute its contents as a Lua chunk.
-    /// Chunk name is set to `@<path>`.
-    pub fn exec_file(&mut self, path: &str) -> LuaResult<()> { ... }
-
-    /// Compile a Lua source string and return a function handle.
-    /// Chunk name is set to `"=(string)"`.
-    pub fn load(&mut self, source: &str) -> LuaResult<Function> { ... }
-
-    /// Compile Lua source bytes (or load a binary chunk) and return
-    /// a function handle.
-    pub fn load_bytes(
-        &mut self, source: &[u8], name: &str,
-    ) -> LuaResult<Function> { ... }
-
-    /// Read a file (or stdin if `None`) and compile it, returning a
-    /// function handle. Handles shebang lines in executable scripts.
-    pub fn load_file(
-        &mut self, path: Option<&str>,
-    ) -> LuaResult<Function> { ... }
-
-    // -- Globals --
-
-    /// Get a global variable, converting via FromLua.
-    /// Takes `&mut self` because looking up a string key may intern
-    /// the name.
-    pub fn global<V: FromLua>(
-        &mut self, name: &str,
-    ) -> LuaResult<V> { ... }
-
-    /// Set a global variable from a Rust value, converting via IntoLua.
-    pub fn set_global<V: IntoLua>(
-        &mut self, name: &str, value: V,
-    ) -> LuaResult<()> { ... }
-
-    // -- Object creation --
-
-    /// Allocate a new empty table and return a handle.
-    pub fn create_table(&mut self) -> Table { ... }
-
-    /// Intern a byte string via the GC string table.
-    pub fn create_string(&mut self, s: &[u8]) -> Val { ... }
-
-    /// Register a Rust function as a global Lua function.
-    /// See [Implementing Native Functions](#implementing-native-functions)
-    /// for the `RustFn` signature and usage.
-    pub fn register_function(
-        &mut self, name: &str, func: RustFn,
-    ) -> LuaResult<()> { ... }
-
-    // -- Userdata creation --
-
-    /// Create a new userdata containing `data` with no metatable.
-    pub fn create_userdata<T: Any>(&mut self, data: T) -> AnyUserData { ... }
-
-    /// Create a new userdata with a named, registry-cached metatable.
-    /// The metatable is stored in the registry under `type_name` and
-    /// reused for subsequent calls with the same name.
-    pub fn create_typed_userdata<T: Any>(
-        &mut self, data: T, type_name: &str,
-    ) -> LuaResult<AnyUserData> { ... }
-
-    /// Create or get a named metatable for a userdata type.
-    pub fn create_userdata_metatable(
-        &mut self, type_name: &str,
-    ) -> LuaResult<Table> { ... }
-
-    // -- Calling functions --
-
-    /// Call a loaded Function handle with arguments and collect results.
-    ///
-    /// Arguments and results are raw `Val` values. For type-safe
-    /// conversions, use `IntoLua`/`FromLua` on individual values.
-    pub fn call_function(
-        &mut self, func: &Function, args: &[Val],
-    ) -> LuaResult<Vec<Val>> { ... }
-
-    /// Call a loaded Function handle, appending a stack traceback
-    /// on error. Used by the CLI to match PUC-Rio's `docall` pattern.
-    pub fn call_function_traced(
-        &mut self, func: &Function, args: &[Val],
-    ) -> LuaResult<Vec<Val>> { ... }
-
-    // -- Table operations --
-
-    /// Raw set on a table handle (no metamethod dispatch).
-    pub fn table_raw_set(
-        &mut self, table: &Table, key: Val, value: Val,
-    ) -> LuaResult<()> { ... }
-
-    // -- GC control --
-
-    /// Run a full garbage collection cycle.
-    pub fn gc_collect(&mut self) -> LuaResult<()> { ... }
-
-    /// Get current memory usage in bytes.
-    pub fn gc_count(&self) -> usize { ... }
-
-    /// Stop automatic garbage collection.
-    pub fn gc_stop(&mut self) { ... }
-
-    /// Restart automatic garbage collection.
-    pub fn gc_restart(&mut self) { ... }
-
-    /// Perform an incremental GC step. Returns true if a cycle completed.
-    pub fn gc_step(&mut self, step_size: i64) -> LuaResult<bool> { ... }
-
-    /// Set GC pause parameter (percentage). Returns the previous value.
-    pub fn gc_set_pause(&mut self, pause: u32) -> u32 { ... }
-
-    /// Set GC step multiplier. Returns the previous value.
-    pub fn gc_set_step_multiplier(&mut self, stepmul: u32) -> u32 { ... }
+    pub fn gc_collect(&mut self) -> LuaResult<()>;
+    pub fn gc_stop(&mut self);
+    pub fn gc_restart(&mut self);
+    pub fn gc_step(&mut self, budget: i64) -> LuaResult<bool>;
+    pub fn memory_used(&self) -> usize;
+    pub fn gc_set_pause(&mut self, pause: u32) -> u32;
+    pub fn gc_set_step_multiplier(&mut self, stepmul: u32) -> u32;
 }
 ```
 
@@ -191,241 +66,19 @@ Use `Lua::new_with(StdLib::BASE | StdLib::STRING)` to load only
 selected libraries. This enables sandboxing by excluding dangerous
 libraries (IO, OS, debug).
 
-## Conversion Traits
+## Scopes and Handles
 
-### IntoLua / FromLua
-
-```text
-/// Convert a Rust value into a Lua value.
-pub trait IntoLua {
-    fn into_lua(self, lua: &mut Lua) -> LuaResult<Val>;
-}
-
-/// Convert a Lua value into a Rust value.
-pub trait FromLua: Sized {
-    fn from_lua(val: Val, lua: &Lua) -> LuaResult<Self>;
-}
-```
-
-Implemented for:
-
-| Rust Type | Lua Type | Direction |
-|-----------|----------|-----------|
-| `()` | nil | both |
-| `bool` | boolean | both |
-| `f64`, `f32` | number | both |
-| `i8`..`i64`, `u8`..`u64` | number (with range check) | both |
-| `String` | string | both |
-| `&str` | string | IntoLua only |
-| `&[u8]` | string | IntoLua only |
-| `Vec<u8>` | string (raw bytes) | FromLua only |
-| `Val` | (any) | both (passthrough) |
-| `Table` | table | both |
-| `Function` | function | both |
-| `Thread` | thread | both |
-| `AnyUserData` | userdata | both |
-
-### IntoLuaMulti / FromLuaMulti
-
-For functions with multiple arguments or return values:
-
-```text
-pub trait IntoLuaMulti {
-    fn into_lua_multi(self, lua: &mut Lua) -> LuaResult<Vec<Val>>;
-}
-
-pub trait FromLuaMulti: Sized {
-    fn from_lua_multi(values: &[Val], lua: &Lua) -> LuaResult<Self>;
-}
-```
-
-Implemented for `Vec<Val>` (variable-length) and `()` (zero values).
-
-## Handle Types
-
-### Table
-
-```text
-pub struct Table(/* GcRef<table::Table> */);
-
-impl Table {
-    /// Get a value by key (raw, no metamethods).
-    pub fn raw_get(
-        &self, state: &LuaState, key: Val,
-    ) -> LuaResult<Val> { ... }
-
-    /// Set a value by key (raw, no metamethods).
-    pub fn raw_set(
-        &self, state: &mut LuaState, key: Val, value: Val,
-    ) -> LuaResult<()> { ... }
-
-    /// Raw length (no `__len` metamethod).
-    pub fn raw_len(&self, state: &LuaState) -> i64 { ... }
-
-    /// Set or clear the metatable.
-    pub fn set_metatable(
-        &self, state: &mut LuaState, mt: Option<Table>,
-    ) -> LuaResult<()> { ... }
-
-    /// Get the underlying GcRef.
-    pub fn gc_ref(self) -> GcRef<table::Table> { ... }
-}
-```
-
-Note: Table handle methods take `&LuaState` (the internal VM state),
-not `&Lua`. Handles serve both the public API and stdlib internals.
-Use `lua.state()` / `lua.state_mut()` (which are `pub(crate)`) to get
-the state reference, or use `Lua::table_raw_set()` for the public-facing
-convenience method.
-
-### Function
-
-```text
-pub struct Function(/* GcRef<Closure> */);
-
-impl Function {
-    /// Get the underlying GcRef.
-    pub fn gc_ref(self) -> GcRef<Closure> { ... }
-}
-```
-
-Call a Function via `Lua::call_function()` or `Lua::call_function_traced()`.
-
-### Thread
-
-```text
-pub struct Thread(/* GcRef<LuaThread> */);
-
-impl Thread {
-    /// Get the status of this coroutine thread.
-    pub fn status(&self, state: &LuaState) -> ThreadStatus { ... }
-
-    /// Get the underlying GcRef.
-    pub fn gc_ref(self) -> GcRef<LuaThread> { ... }
-}
-
-pub enum ThreadStatus {
-    Initial,    // loaded, not yet started
-    Running,    // currently executing
-    Suspended,  // yielded, waiting to be resumed
-    Normal,     // resumed another coroutine, waiting
-    Dead,       // finished or errored
-}
-```
-
-### AnyUserData
-
-```text
-pub struct AnyUserData(/* GcRef<Userdata> */);
-
-impl AnyUserData {
-    /// Borrow the inner data as `&T`.
-    /// Returns None if the type doesn't match or the userdata was collected.
-    pub fn borrow<'a, T: Any>(
-        &self, state: &'a LuaState,
-    ) -> Option<&'a T> { ... }
-
-    /// Borrow the inner data as `&mut T`.
-    pub fn borrow_mut<'a, T: Any>(
-        &self, state: &'a mut LuaState,
-    ) -> Option<&'a mut T> { ... }
-
-    /// Set or clear the metatable.
-    pub fn set_metatable(
-        &self, state: &mut LuaState, mt: Option<Table>,
-    ) -> LuaResult<()> { ... }
-
-    /// Get the metatable, if set.
-    pub fn metatable(&self, state: &LuaState) -> Option<Table> { ... }
-
-    /// Get the underlying GcRef.
-    pub fn gc_ref(self) -> GcRef<Userdata> { ... }
-}
-```
-
-## Embedding Example
-
-Mirrored at [`examples/embedding.rs`](../../examples/embedding.rs).
-
-```rust
-use rilua::{Lua, LuaApiMut, StdLib, Val};
-
-fn main() -> rilua::LuaResult<()> {
-    let mut lua = Lua::new_with(StdLib::ALL)?;
-
-    // Execute Lua code
-    lua.exec(r#"
-        x = 1 + 2
-        msg = string.format("x = %d", x)
-    "#)?;
-
-    // Read Lua globals from Rust
-    let x: f64 = lua.global("x")?;
-    assert_eq!(x, 3.0);
-
-    let msg: String = lua.global("msg")?;
-    assert_eq!(msg, "x = 3");
-
-    // Set Lua globals from Rust
-    lua.set_global("greeting", "hello from Rust")?;
-    lua.exec("print(greeting)")?;
-
-    // Load and call a function
-    let func = lua.load("return 1 + 2")?;
-    let results = lua.call_function(&func, &[])?;
-    assert_eq!(results, vec![Val::Num(3.0)]);
-
-    Ok(())
-}
-```
-
-## Implementing Native Functions
-
-Native functions use the low-level stack-based API via `LuaState`.
-This is the same API used by the standard library implementation.
-
-Mirrored at [`examples/native_function.rs`](../../examples/native_function.rs).
-
-```rust
-use rilua::vm::state::LuaState;
-use rilua::LuaResult;
-use rilua::{Lua, LuaApiMut, RustFn};
-
-/// A native function that adds two numbers.
-/// Arguments are on the stack at indices base..top.
-/// Returns the number of results pushed.
-fn my_add(state: &mut LuaState) -> LuaResult<u32> {
-    let a = state.check_number(1)?;
-    let b = state.check_number(2)?;
-    state.push_number(a + b);
-    Ok(1)
-}
-
-fn main() -> rilua::LuaResult<()> {
-    let mut lua = Lua::new()?;
-    let f: RustFn = my_add;
-    lua.register_function("my_add", f)?;
-    lua.exec("print(my_add(10, 20))")?; // prints 30
-    Ok(())
-}
-```
-
-The `RustFn` type is `fn(&mut LuaState) -> LuaResult<u32>`. It takes
-a function pointer, not a closure. For native functions that capture
-state or use typed arguments, see [Scoped Handles](#scoped-handles).
-
-## Scoped Handles
-
-The `rilua::scope` module is a second way to reach the heap from Rust,
-and the one to prefer for new code. The handle types above and the
-stack API each cover half of the problem: the handles are typed but do
-not keep their object alive, and the stack keeps values alive but is
-untyped. A scoped handle is both.
-
-| | Rooted by | Lifetime |
+| Handle | Rooted by | Lifetime |
 |---|---|---|
 | `Table<'s>`, `Function<'s>`, `LuaStr<'s>`, `Userdata<'s>`, `Thread<'s>`, `Value<'s>` | the enclosing `Scope` | cannot escape the scope (checked by the compiler) |
 | `Global<T>` | itself | until the last clone is dropped |
+
+`Scope` creates objects (`create_table`, `create_string`,
+`create_userdata`, `create_function`, `create_static`), compiles code
+(`load`, `load_file`), and reaches `globals()` and `registry()`. A
+nested `cx.scope(...)` releases its handles when it returns, which
+bounds root growth inside loops. The rustdoc of `rilua::scope` lists
+every method.
 
 Mirrored at [`examples/scoped_function.rs`](../../examples/scoped_function.rs).
 
@@ -464,29 +117,82 @@ fn main() -> rilua::LuaResult<()> {
 }
 ```
 
-**How rooting works.** The GC keeps an API root area
-(`GcState::api_roots`). Creating a handle pushes its value there, and
-a scope truncates the area back when it ends, so a nested
-`cx.scope(...)` bounds growth inside loops. Arguments of a native call
-are already rooted by the caller's frame and cost only a type check.
-`Global`s are tracked through weak references, so dropping one needs
-no access to the state. Both are marked at the start of a cycle and
-again in the atomic phase, because handles created during propagation
-are not covered by a barrier.
+## Conversions
 
-**Native functions.** `Scope::create_function` accepts any
-`Fn(&mut Scope) -> LuaResult<Rets>` closure. Arguments follow PUC-Rio's
-`luaL_check*` rules and error messages (the conversion table is in the
-`FromArg` rustdoc). Errors get the `luaL_error` position prefix, and
-yielding across the call fails as it does for a C function. The VM
-calls these closures through a trampoline `RustFn`, so the existing
-call path is unchanged.
+| Trait | Used for |
+|---|---|
+| `FromArg` / `FromArgs` | native-function arguments (`cx.arg(n)`, `cx.args()`) |
+| `FromValue` / `FromValues` | call results and table reads |
+| `IntoValue` / `IntoValues` | arguments, results (`cx.ret(...)`) and table writes |
+
+Arguments follow PUC-Rio's `luaL_check*` rules and messages: numbers
+accept numeric strings, integers truncate like the C cast, `Option<T>`
+treats nil and absence alike, and errors read
+`bad argument #n to 'name' (T expected, got U)` with the name taken
+from the caller. Tuples (up to eight) and `Variadic` carry several
+values. The full table is in the `FromArg` rustdoc.
+
+## Implementing Native Functions
+
+A native function has the signature
+`fn(&mut Scope<'s>) -> LuaResult<Rets<'s>>`. `native!(f)` compiles it
+to a static entry point (`StaticFn`) with no allocation, which
+`create_static` turns into a Lua function. `create_function` takes a
+closure that captures Rust state; the VM calls it through a trampoline.
+The standard library is written this way.
+
+Mirrored at [`examples/native_function.rs`](../../examples/native_function.rs).
+
+```rust
+use rilua::scope::{Rets, Scope};
+use rilua::{Lua, LuaResult};
+
+/// A native function that adds two numbers.
+fn my_add<'s>(cx: &mut Scope<'s>) -> LuaResult<Rets<'s>> {
+    let (a, b): (f64, f64) = cx.args()?;
+    Ok(cx.ret(a + b))
+}
+
+fn main() -> LuaResult<()> {
+    let mut lua = Lua::new()?;
+    lua.scope(|cx| {
+        let f = cx.create_static(rilua::native!(my_add));
+        cx.globals().set(cx, "my_add", f)
+    })?;
+    lua.exec("print(my_add(10, 20))")?; // prints 30
+    Ok(())
+}
+```
+
+Errors returned from a native function get the `luaL_error` position
+prefix, and yielding across one fails as it does for a C function.
+Userdata with a shared metatable, coroutines and error handling are
+shown in [`examples/advanced_embedding.rs`](../../examples/advanced_embedding.rs).
+
+## Rooting and Barriers
+
+**Rooting.** The GC keeps an API root area (`GcState::api_roots`).
+Creating a handle pushes its value there, and a scope truncates the
+area when it ends. Arguments of a native call are already rooted by
+the caller's frame and cost only a type check. `Global`s are tracked
+through weak references, so dropping one needs no access to the
+state. Both are marked at the start of a cycle and again in the atomic
+phase, because handles created during propagation are not covered by a
+barrier.
 
 **Barriers.** Handle methods are the only way to mutate the heap
 through this API, and each applies the matching barrier
-(`Gc::set_closure_env`, `Gc::set_userdata_metatable`,
-`Gc::set_table_metatable`, `barrier_back`). `setfenv`,
-`debug.setfenv` and `debug.setmetatable` use the same helpers.
+(`set_closure_env`, `set_userdata_metatable`, `set_table_metatable`,
+`barrier_back`). `setfenv`, `debug.setfenv`, `debug.setmetatable` and
+`module` use the same helpers.
+
+**Stack-style primitives.** A few library functions stay on the
+internal stack API because they manipulate frames, threads or their
+own upvalues, which handles do not model: `pcall`, `xpcall`,
+`select`, the `load` family, `getfenv`/`setfenv`, the iterator
+factories, `require`, `module` and the loaders, `string.gmatch`'s and
+`io.lines`' iterators, and the coroutine, debug and test (`T`)
+libraries.
 
 Measured costs are in [performance.md](performance.md#scoped-handles).
 
