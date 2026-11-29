@@ -88,3 +88,7 @@ proptest = "1"
 [[bench]]
 name = "interpreter"
 harness = false
+
+[[bench]]
+name = "scope"
+harness = false

@@ -62,6 +62,7 @@ unsafe extern "C" {
     pub(crate) fn tmpfile() -> *mut LibcFile;
     pub(crate) fn fscanf(stream: *mut LibcFile, format: *const u8, ...) -> i32;
     pub(crate) fn fprintf(stream: *mut LibcFile, format: *const u8, ...) -> i32;
+    pub(crate) fn snprintf(s: *mut u8, n: usize, format: *const u8, ...) -> i32;
 
     pub(crate) fn strlen(s: *const u8) -> usize;
 

@@ -231,6 +231,37 @@ cargo bench
 Results go to `target/criterion/`. Use `--save-baseline` and
 `--baseline` flags to compare across changes.
 
+### Scoped Handles
+
+`cargo bench --bench scope` compares three ways to write a native
+function: stack-style (`fn(&mut LuaState)`, VM internals only), scoped
+closures (`create_function`) and scoped statics (`native!` +
+`create_static`, what the standard library uses). `native_call` rows
+are a Lua loop of 10,000 calls; `host_api` rows are 1,000 operations
+from Rust. Criterion medians on the development container (2026-11),
+which is noisy: repeated runs vary by about 10%.
+
+| Benchmark | Stack-style | Scoped closure | Scoped static |
+|---|---|---|---|
+| `native_call/add` (two numbers) | 637 µs | 732 µs | 712 µs |
+| `native_call/table_arg` | 532 µs | 633 µs | 561 µs |
+| `native_call/string_arg` (64 bytes) | 680 µs | 549 µs | 568 µs |
+| `native_call/new_table` | 3.79 ms | 3.14 ms | 1.50 ms |
+| `native_call/callback` (call back into Lua) | 1.00 ms | 1.10 ms | 1.10 ms |
+
+Instruction counts are steadier than wall-clock time. Callgrind,
+per call, scoped static minus stack-style: `add` -4, `table_arg` +9,
+`callback` +13. Over the whole PUC-Rio suite, the scoped standard
+library executes 32.41 G instructions against 33.32 G for the
+stack-style one it replaced (-2.7%).
+
+- Closures cost a trampoline lookup of the boxed closure and its
+  reference count (atomic with the `send` feature).
+- String arguments are faster because `LuaStr` borrows the bytes
+  instead of copying them.
+- Marking 10,000 `Global`s costs the same as marking 10,000 tables held
+  by a Lua table (229 µs vs 227 µs per full collection).
+
 ### PUC-Rio Full Suite Benchmark
 
 The primary wall-clock benchmark:

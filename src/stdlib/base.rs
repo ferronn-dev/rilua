@@ -1,370 +1,315 @@
 //! Base library: print, assert, type, tostring, tonumber, etc.
 //!
 //! Reference: `lbaselib.c` in PUC-Rio Lua 5.1.1.
+//!
+//! Library functions are scoped native functions (`fn(&mut Scope) ->
+//! LuaResult<Rets>`). The VM primitives (`pcall`, `xpcall`, `select`, the
+//! `load` family) and the functions whose state lives in C-closure
+//! upvalues (`pairs`, `ipairs`, `newproxy`) stay stack-style. All of them
+//! check arguments as `lbaselib.c` does, in the same order, with
+//! `luaL_check*` messages and the caller-derived function name.
+
+// Native functions share one signature, fallible or not; variable names
+// follow `lbaselib.c`.
+#![allow(clippy::unnecessary_wraps, clippy::many_single_char_names)]
 
 use std::io::Write;
 
 use crate::error::{LuaError, LuaResult, RuntimeError};
+use crate::scope::{Function, LuaStr, Rets, Scope, Table as STable, Value, lua_integer};
 use crate::vm::callinfo::LUA_MULTRET;
 use crate::vm::execute;
-use crate::vm::metatable::{self, val_raw_equal};
+use crate::vm::metatable;
 use crate::vm::state::LuaState;
 use crate::vm::table::Table;
 use crate::vm::value::{Userdata, Val};
 
-// ---------------------------------------------------------------------------
-// Argument helpers
-// ---------------------------------------------------------------------------
+type Ret<'s> = LuaResult<Rets<'s>>;
 
-/// Number of arguments passed to the current function.
+/// `LUAI_MAXCSTACK` in 5.1.1: the most stack slots a C function may use.
+const LUAI_MAXCSTACK: usize = 2048;
+
+fn simple_error(msg: impl Into<String>) -> LuaError {
+    LuaError::Runtime(RuntimeError {
+        message: msg.into(),
+        level: 0,
+        traceback: vec![],
+    })
+}
+
+// ----- Stack-style argument checks (`luaL_check*`) --------------------------
+
 #[inline]
 fn nargs(state: &LuaState) -> usize {
     state.top.saturating_sub(state.base)
 }
 
-/// Gets argument at position `n` (0-indexed from first arg).
-///
-/// Returns `Val::Nil` if `n` is past the actual argument count.
+/// Argument `n` (1-based), or `None` if absent.
+#[inline]
+fn arg_opt(state: &LuaState, n: usize) -> Option<Val> {
+    (n >= 1 && n <= nargs(state)).then(|| state.stack_get(state.base + n - 1))
+}
+
 #[inline]
 fn arg(state: &LuaState, n: usize) -> Val {
-    let idx = state.base + n;
-    if idx < state.top {
-        state.stack_get(idx)
-    } else {
-        Val::Nil
+    arg_opt(state, n).unwrap_or(Val::Nil)
+}
+
+/// `luaL_checkany`.
+fn check_any(state: &LuaState, n: usize) -> LuaResult<Val> {
+    arg_opt(state, n).ok_or_else(|| state.arg_error(n, "value expected"))
+}
+
+/// `luaL_checktype(L, n, LUA_TTABLE)`.
+fn check_table(state: &LuaState, n: usize) -> LuaResult<crate::vm::gc::arena::GcRef<Table>> {
+    match arg_opt(state, n) {
+        Some(Val::Table(r)) => Ok(r),
+        _ => Err(state.type_error(n, "table")),
     }
 }
 
-/// Returns "bad argument" error.
-fn bad_argument(name: &str, n: usize, msg: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: format!("bad argument #{n} to '{name}' ({msg})"),
-        level: 0,
-        traceback: vec![],
-    })
+/// `luaL_checkint`: a number (or numeric string) as a C `int`.
+fn check_int(state: &LuaState, n: usize) -> LuaResult<i32> {
+    match arg_opt(state, n) {
+        Some(Val::Num(x)) => Ok(lua_integer(x) as i32),
+        Some(v @ Val::Str(_)) => execute::coerce_to_number(v, &state.gc)
+            .map(|x| lua_integer(x) as i32)
+            .ok_or_else(|| state.type_error(n, "number")),
+        _ => Err(state.type_error(n, "number")),
+    }
 }
 
-/// Returns a simple runtime error (no source location).
-fn simple_error(msg: String) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: msg,
-        level: 0,
-        traceback: vec![],
-    })
+/// `luaL_optint`.
+fn opt_int(state: &LuaState, n: usize, default: i32) -> LuaResult<i32> {
+    match arg_opt(state, n) {
+        None | Some(Val::Nil) => Ok(default),
+        Some(_) => check_int(state, n),
+    }
 }
 
-/// Check minimum argument count.
-fn check_args(name: &str, state: &LuaState, min: usize) -> LuaResult<()> {
-    if nargs(state) < min {
-        Err(bad_argument(name, min, "value expected"))
+/// `luaL_optstring`: the argument's bytes (numbers convert), or `None`.
+fn opt_string(state: &LuaState, n: usize) -> LuaResult<Option<Vec<u8>>> {
+    match arg_opt(state, n) {
+        None | Some(Val::Nil) => Ok(None),
+        Some(Val::Str(r)) => Ok(Some(
+            state
+                .gc
+                .string_arena
+                .get(r)
+                .map(|s| s.data().to_vec())
+                .unwrap_or_default(),
+        )),
+        Some(v @ Val::Num(_)) => Ok(Some(format!("{v}").into_bytes())),
+        Some(_) => Err(state.type_error(n, "string")),
+    }
+}
+
+/// `luaL_checkstack(L, n, msg)` for a function with `nargs` arguments.
+fn check_stack(nargs: usize, n: usize, msg: &str) -> LuaResult<()> {
+    // `lua_checkstack`: `(L->top - L->base + size) > LUAI_MAXCSTACK`.
+    if nargs.saturating_add(n) > LUAI_MAXCSTACK {
+        Err(simple_error(format!("stack overflow ({msg})")))
     } else {
         Ok(())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Metafield helpers (for __tostring, __metatable -- not in TMS enum)
-// ---------------------------------------------------------------------------
-
-/// Looks up a named metafield in a value's metatable.
-///
-/// Unlike the TMS-based lookup, this works for any string key
-/// (e.g., `__tostring`, `__metatable`).
+/// `luaL_getmetafield` (raw lookup in the metatable).
 fn get_metafield(gc: &mut crate::vm::state::Gc, val: Val, name: &[u8]) -> Option<Val> {
     let mt = match val {
         Val::Table(r) => gc.tables.get(r).and_then(Table::metatable)?,
         Val::Userdata(r) => gc.userdata.get(r).and_then(Userdata::metatable)?,
         _ => gc.type_metatables[metatable::type_tag(val)]?,
     };
-
     let key_ref = gc.intern_string(name);
     let table = gc.tables.get(mt)?;
     let result = table.get_str(key_ref, &gc.string_arena);
     if result.is_nil() { None } else { Some(result) }
 }
 
+/// The text `strerror` gives for an I/O error (no " (os error N)").
+fn strerror(err: &std::io::Error) -> String {
+    super::os::strerror(err)
+}
+
 // ---------------------------------------------------------------------------
-// print
+// print, type, tostring, tonumber
 // ---------------------------------------------------------------------------
 
-/// Implements Lua's `print(...)`.
-///
-/// Tab-separated values, newline-terminated. Uses `tostring()` conversion
-/// for each argument.
-///
-/// Reference: `luaB_print` in `lbaselib.c`.
-pub fn lua_print(state: &mut LuaState) -> LuaResult<u32> {
-    let base = state.base;
-    let top = state.top;
-    let n = top.saturating_sub(base);
-
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-
-    for i in 0..n {
-        if i > 0 {
-            let _ = out.write_all(b"\t");
-        }
-        let val = state.stack_get(base + i);
-        let _ = match val {
-            Val::Nil => out.write_all(b"nil"),
-            Val::Bool(b) => {
-                if b {
-                    out.write_all(b"true")
-                } else {
-                    out.write_all(b"false")
-                }
+/// `print(...)`: each argument goes through the global `tostring`.
+pub(crate) fn lua_print<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let tostring: Value<'_> = cx.globals().get(cx, "tostring")?;
+    let mut out = Vec::new();
+    for i in 1..=cx.nargs() {
+        let v: Value<'_> = cx.arg(i)?;
+        let s = cx.scope(|cx| -> LuaResult<Vec<u8>> {
+            // `lua_call` on whatever `tostring` is.
+            let f = tostring.to::<Function<'_>>(cx).map_err(|_| {
+                simple_error(format!("attempt to call a {} value", tostring.type_name()))
+            })?;
+            let r: Value<'_> = f.call(cx, v)?;
+            match r.type_name() {
+                "string" | "number" => r.to::<Vec<u8>>(cx),
+                _ => Err(simple_error("'tostring' must return a string to 'print'")),
             }
+        })?;
+        if i > 1 {
+            out.push(b'\t');
+        }
+        out.extend_from_slice(&s);
+    }
+    out.push(b'\n');
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    let _ = lock.write_all(&out);
+    let _ = lock.flush();
+    Ok(Rets::none())
+}
+
+/// `type(v)`
+pub(crate) fn lua_type<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let v: Value<'_> = cx.arg(1)?;
+    Ok(cx.ret(v.type_name()))
+}
+
+/// `tostring(v)`: `__tostring` (any result), else the primitive form.
+pub(crate) fn lua_tostring<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let v: Value<'_> = cx.arg(1)?;
+    if let Some(tm) = get_metafield(&mut cx.state().gc, v.to_val(), b"__tostring") {
+        let tm = cx.adopt(tm);
+        let f = tm
+            .to::<Function<'_>>(cx)
+            .map_err(|_| simple_error(format!("attempt to call a {} value", tm.type_name())))?;
+        let r: Value<'_> = f.call(cx, v)?;
+        return Ok(cx.ret(r));
+    }
+    let raw = v.to_val();
+    Ok(match raw {
+        Val::Str(_) => cx.ret(v),
+        Val::Nil => cx.ret("nil"),
+        Val::Bool(b) => cx.ret(if b { "true" } else { "false" }),
+        // Numbers use "%.14g"; other values "type: 0xADDR".
+        _ => cx.ret(format!("{raw}")),
+    })
+}
+
+/// C `strtoul(s, &end, base)` over a C string: returns the value and
+/// whether any digit was read (`s1 != s2`) with nothing but spaces after.
+fn strtoul_full(s: &[u8], base: u32) -> Option<u64> {
+    let s = s.iter().position(|&b| b == 0).map_or(s, |end| &s[..end]);
+    let is_space = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+    let mut i = 0;
+    while i < s.len() && is_space(s[i]) {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+        neg = s[i] == b'-';
+        i += 1;
+    }
+    if base == 16
+        && i + 2 < s.len() + 1
+        && s.get(i) == Some(&b'0')
+        && matches!(s.get(i + 1), Some(b'x' | b'X'))
+        && s.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+    {
+        i += 2;
+    }
+    let start = i;
+    let mut n: u64 = 0;
+    let mut overflow = false;
+    while i < s.len() {
+        let Some(d) = (s[i] as char).to_digit(base) else {
+            break;
+        };
+        match n
+            .checked_mul(u64::from(base))
+            .and_then(|m| m.checked_add(u64::from(d)))
+        {
+            Some(m) => n = m,
+            None => overflow = true,
+        }
+        i += 1;
+    }
+    if i == start {
+        return None; // no digits: endptr = s1
+    }
+    while i < s.len() && is_space(s[i]) {
+        i += 1;
+    }
+    if i != s.len() {
+        return None; // invalid trailing characters
+    }
+    Some(if overflow {
+        u64::MAX
+    } else if neg {
+        n.wrapping_neg()
+    } else {
+        n
+    })
+}
+
+/// `tonumber(e [, base])`
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn lua_tonumber<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let base = cx.arg::<Option<i32>>(2)?.unwrap_or(10);
+    if base == 10 {
+        let v: Value<'_> = cx.arg(1)?;
+        let n = v.to::<f64>(cx).ok();
+        return Ok(cx.ret(n));
+    }
+    let s = cx.arg::<LuaStr<'_>>(1)?.as_bytes(cx).to_vec();
+    if !(2..=36).contains(&base) {
+        return Err(cx.state().arg_error(2, "base out of range"));
+    }
+    let n = strtoul_full(&s, base as u32).map(|n| n as f64);
+    Ok(cx.ret(n))
+}
+
+// ---------------------------------------------------------------------------
+// assert, error
+// ---------------------------------------------------------------------------
+
+/// `assert(v [, message])`: returns all arguments when `v` is true.
+pub(crate) fn lua_assert<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let v: Value<'_> = cx.arg(1)?;
+    if !v.is_truthy() {
+        let msg: Option<String> = cx.arg(2)?;
+        return Err(simple_error(
+            msg.unwrap_or_else(|| "assertion failed!".to_string()),
+        ));
+    }
+    let n = cx.nargs();
+    for i in 1..=n {
+        let a: Value<'_> = cx.arg(i)?;
+        cx.push_raw(a.to_val());
+    }
+    Ok(Rets::pushed(n as u32))
+}
+
+/// `error(message [, level])`
+pub(crate) fn lua_error<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let level = cx.arg::<Option<i32>>(2)?.unwrap_or(1);
+    let msg = cx
+        .arg::<Option<Value<'_>>>(1)?
+        .map_or(Val::Nil, Value::to_val);
+    let state = cx.state();
+    // `lua_isstring`: strings and numbers get the position prefix.
+    let error_val = if matches!(msg, Val::Str(_) | Val::Num(_)) && level > 0 {
+        let mut full = execute::get_where(state, level.unsigned_abs()).into_bytes();
+        match msg {
             Val::Str(r) => {
                 if let Some(s) = state.gc.string_arena.get(r) {
-                    out.write_all(s.data())
-                } else {
-                    out.write_all(b"string: ???")
+                    full.extend_from_slice(s.data());
                 }
             }
-            _ => {
-                let s = format!("{val}");
-                out.write_all(s.as_bytes())
-            }
-        };
-    }
-    let _ = out.write_all(b"\n");
-    let _ = out.flush();
-
-    Ok(0)
-}
-
-// ---------------------------------------------------------------------------
-// type
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `type(v)`.
-///
-/// Returns the type name as a string.
-/// Reference: `luaB_type` in `lbaselib.c`.
-pub fn lua_type(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("type", state, 1)?;
-    let val = arg(state, 0);
-    let name = val.type_name();
-    let r = state.gc.intern_string(name.as_bytes());
-    state.push(Val::Str(r));
-    Ok(1)
-}
-
-// ---------------------------------------------------------------------------
-// tostring
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `tostring(v)`.
-///
-/// Respects `__tostring` metamethod. Otherwise converts to string:
-/// - nil -> "nil", booleans -> "true"/"false"
-/// - numbers -> %.14g formatted
-/// - strings -> identity
-/// - other -> "type: 0xADDR"
-///
-/// Reference: `luaB_tostring` in `lbaselib.c`.
-pub fn lua_tostring(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("tostring", state, 1)?;
-    let val = arg(state, 0);
-
-    // Check __tostring metamethod.
-    if let Some(tm_val) = get_metafield(&mut state.gc, val, b"__tostring") {
-        // Call __tostring(val).
-        let call_base = state.top;
-        state.ensure_stack(call_base + 3);
-        state.stack_set(call_base, tm_val);
-        state.stack_set(call_base + 1, val);
-        state.top = call_base + 2;
-
-        state.call_function(call_base, 1)?;
-
-        // Result is at call_base (poscall put it there).
-        let result = state.stack_get(call_base);
-        state.push(result);
-        return Ok(1);
-    }
-
-    let result = val_to_str(state, val);
-    state.push(result);
-    Ok(1)
-}
-
-/// Converts a value to a Lua string without metamethods.
-fn val_to_str(state: &mut LuaState, val: Val) -> Val {
-    match val {
-        Val::Str(_) => val,
-        Val::Nil => {
-            let r = state.gc.intern_string(b"nil");
-            Val::Str(r)
+            _ => full.extend_from_slice(format!("{msg}").as_bytes()),
         }
-        Val::Bool(b) => {
-            let s = if b {
-                b"true".as_ref()
-            } else {
-                b"false".as_ref()
-            };
-            let r = state.gc.intern_string(s);
-            Val::Str(r)
-        }
-        Val::Num(_) => {
-            let s = format!("{val}");
-            let r = state.gc.intern_string(s.as_bytes());
-            Val::Str(r)
-        }
-        _ => {
-            // "type: 0xADDR" format
-            let s = format!("{val}");
-            let r = state.gc.intern_string(s.as_bytes());
-            Val::Str(r)
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// tonumber
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `tonumber(v, base?)`.
-///
-/// Base 10 (default): converts numbers and numeric strings.
-/// Other bases (2-36): converts string to integer in that base.
-/// Returns nil if conversion fails.
-///
-/// Reference: `luaB_tonumber` in `lbaselib.c`.
-pub fn lua_tonumber(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("tonumber", state, 1)?;
-    let val = arg(state, 0);
-    let base_arg = arg(state, 1);
-
-    let base = match base_arg {
-        Val::Nil => 10,
-        Val::Num(n) => n as i64,
-        _ => {
-            return Err(bad_argument(
-                "tonumber",
-                2,
-                "number expected, got non-number",
-            ));
-        }
-    };
-
-    if base == 10 {
-        // Standard conversion.
-        if let Some(n) = execute::coerce_to_number(val, &state.gc) {
-            state.push(Val::Num(n));
-        } else {
-            state.push(Val::Nil);
-        }
+        Val::Str(state.gc.intern_string(&full))
     } else {
-        // Non-decimal base.
-        if !(2..=36).contains(&base) {
-            return Err(bad_argument("tonumber", 2, "base out of range"));
-        }
-        let Val::Str(r) = val else {
-            return Err(bad_argument("tonumber", 1, "string expected"));
-        };
-        let s = state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|ls| String::from_utf8_lossy(ls.data()).to_string())
-            .unwrap_or_default();
-        let trimmed = s.trim();
-        #[allow(clippy::cast_precision_loss)]
-        if let Ok(n) = u64::from_str_radix(trimmed, base as u32) {
-            state.push(Val::Num(n as f64));
-        } else {
-            state.push(Val::Nil);
-        }
-    }
-    Ok(1)
-}
-
-// ---------------------------------------------------------------------------
-// assert
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `assert(v, msg?)`.
-///
-/// If the first argument is falsy, raises an error with the optional
-/// message (default: "assertion failed!"). If truthy, returns ALL arguments.
-///
-/// Reference: `luaB_assert` in `lbaselib.c`.
-pub fn lua_assert(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("assert", state, 1)?;
-    let val = arg(state, 0);
-
-    if !val.is_truthy() {
-        let msg = arg(state, 1);
-        let error_msg = if let Val::Str(r) = msg {
-            state.gc.string_arena.get(r).map_or_else(
-                || "assertion failed!".to_string(),
-                |s| String::from_utf8_lossy(s.data()).to_string(),
-            )
-        } else if msg.is_nil() {
-            "assertion failed!".to_string()
-        } else {
-            format!("{msg}")
-        };
-
-        return Err(simple_error(error_msg));
-    }
-
-    // Return all arguments.
-    let n = nargs(state);
-    Ok(n as u32)
-}
-
-// ---------------------------------------------------------------------------
-// error
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `error(msg, level?)`.
-///
-/// Raises a runtime error. If `msg` is a string and `level > 0`,
-/// prepends source location. The error object (which can be any Lua value)
-/// is stored in `state.error_object` for `pcall`/`xpcall` to retrieve.
-///
-/// Reference: `luaB_error` in `lbaselib.c`.
-pub fn lua_error(state: &mut LuaState) -> LuaResult<u32> {
-    let msg = arg(state, 0);
-    let level_arg = arg(state, 1);
-
-    let level: u32 = match level_arg {
-        Val::Num(n) => {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let l = n as u32;
-            l
-        }
-        _ => 1, // default level
+        msg
     };
-
-    // If msg is a string or number (lua_isstring) and level > 0, prepend source location.
-    // PUC-Rio's lua_isstring returns true for both strings and numbers.
-    let is_stringable = matches!(msg, Val::Str(_) | Val::Num(_));
-    let error_val = if is_stringable && level > 0 {
-        let where_prefix = execute::get_where(state, level);
-        let original = match msg {
-            Val::Str(r) => state
-                .gc
-                .string_arena
-                .get(r)
-                .map(|s| String::from_utf8_lossy(s.data()).to_string())
-                .unwrap_or_default(),
-            _ => format!("{msg}"),
-        };
-        let full_msg = format!("{where_prefix}{original}");
-        let new_r = state.gc.intern_string(full_msg.as_bytes());
-        Val::Str(new_r)
-    } else {
-        msg // Non-string/number: throw as-is.
-    };
-
-    // Store the error object for pcall to retrieve.
     state.error_object = Some(error_val);
-
-    // Create the error message string for the RuntimeError.
     let display_msg = match error_val {
         Val::Str(r) => state
             .gc
@@ -375,51 +320,32 @@ pub fn lua_error(state: &mut LuaState) -> LuaResult<u32> {
         Val::Nil => "nil".to_string(),
         _ => format!("{error_val}"),
     };
-
     Err(LuaError::Runtime(RuntimeError {
         message: display_msg,
-        level,
+        level: level.unsigned_abs(),
         traceback: vec![],
     }))
 }
 
 // ---------------------------------------------------------------------------
-// pcall
+// pcall, xpcall (VM primitives)
 // ---------------------------------------------------------------------------
 
 /// Implements Lua's `pcall(f, ...)`.
 ///
-/// Calls `f` with the given arguments in protected mode. On success,
-/// returns `true` followed by all return values. On error, returns
-/// `false` followed by the error message.
-///
 /// Reference: `luaB_pcall` in `lbaselib.c`.
-pub fn lua_pcall(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("pcall", state, 1)?;
-
-    let func_pos = state.base; // The function to call is pcall's first argument.
-    let n_call_args = nargs(state) - 1; // Arguments to pass to the function.
-
-    // Save state for error recovery.
+pub(crate) fn lua_pcall(state: &mut LuaState) -> LuaResult<u32> {
+    check_any(state, 1)?;
+    let func_pos = state.base;
+    let n_call_args = nargs(state) - 1;
     let saved_ci = state.ci;
     let saved_n_ccalls = state.n_ccalls;
     let saved_call_depth = state.call_depth;
-
-    // Clear any stale error object.
     state.error_object = None;
-
-    // Set top to include function and its arguments.
     state.top = func_pos + 1 + n_call_args;
-
-    // Attempt the call (through call_function for C-call boundary tracking).
-    let call_result = state.call_function(func_pos, LUA_MULTRET);
-
-    match call_result {
+    match state.call_function(func_pos, LUA_MULTRET) {
         Ok(()) => {
-            // Success: results are at func_pos..state.top.
             let n_inner = state.top - func_pos;
-
-            // Shift results right by 1 to insert "true" prefix.
             state.ensure_stack(state.top + 1);
             for i in (func_pos..state.top).rev() {
                 let v = state.stack_get(i);
@@ -427,121 +353,73 @@ pub fn lua_pcall(state: &mut LuaState) -> LuaResult<u32> {
             }
             state.stack_set(func_pos, Val::Bool(true));
             state.top = func_pos + 1 + n_inner;
-
             Ok((1 + n_inner) as u32)
         }
         Err(err) => {
-            // Error: restore state and push false + error value.
             state.ci = saved_ci;
             state.base = state.call_stack[state.ci].base;
             state.n_ccalls = saved_n_ccalls;
             state.call_depth = saved_call_depth;
-            // Clear overflow flag since ci is back below MAXCALLS.
             if state.ci < crate::vm::state::MAXCALLS {
                 state.ci_overflow = false;
             }
-
-            // Close upvalues opened during the failed call.
             state.close_upvalues(func_pos);
-
-            // Get the error value. Prefer the stored error object (from error()),
-            // falling back to the error message string.
             let error_val = state.error_object.take().unwrap_or_else(|| {
                 let r = state.gc.intern_string(err.to_string().as_bytes());
                 Val::Str(r)
             });
-
             state.stack_set(func_pos, Val::Bool(false));
             state.stack_set(func_pos + 1, error_val);
             state.top = func_pos + 2;
-
             Ok(2)
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// xpcall
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `xpcall(f, err)`.
-///
-/// Calls `f` with no arguments in protected mode. On error, calls the
-/// error handler `err` with the error value. Returns `true` + results
-/// on success, or `false` + handler return value on error.
+/// Implements Lua's `xpcall(f, err)`: `f` is called with no arguments.
 ///
 /// Reference: `luaB_xpcall` in `lbaselib.c`.
-pub fn lua_xpcall(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("xpcall", state, 2)?;
-
-    let func_val = arg(state, 0);
-    let handler_val = arg(state, 1);
-
-    // Set up: keep handler on stack at func_pos (GC-visible), function at
-    // func_pos+1. This prevents the handler closure from being collected
-    // during a GC cycle triggered by the protected call.
+pub(crate) fn lua_xpcall(state: &mut LuaState) -> LuaResult<u32> {
+    let handler_val = check_any(state, 2)?;
+    let func_val = arg(state, 1);
     let func_pos = state.base;
     let handler_slot = func_pos;
     let call_pos = func_pos + 1;
-
-    // Save state for error recovery.
     let saved_ci = state.ci;
     let saved_n_ccalls = state.n_ccalls;
     let saved_call_depth = state.call_depth;
     state.error_object = None;
-
-    // Place handler at func_pos (GC anchor), function at func_pos+1.
+    // Handler at func_pos (GC anchor), function at func_pos+1.
     state.ensure_stack(call_pos + 1);
     state.stack_set(handler_slot, handler_val);
     state.stack_set(call_pos, func_val);
     state.top = call_pos + 1;
-
-    // Attempt the call (through call_function for C-call boundary tracking).
-    let call_result = state.call_function(call_pos, LUA_MULTRET);
-
-    match call_result {
+    match state.call_function(call_pos, LUA_MULTRET) {
         Ok(()) => {
-            // Success: results at call_pos..state.top (call_pos = func_pos + 1).
-            // The handler at func_pos is no longer needed; overwrite with true.
             let n_results = state.top - call_pos;
             state.stack_set(func_pos, Val::Bool(true));
-            // Results are already at func_pos+1..state.top, so just adjust count.
             state.top = func_pos + 1 + n_results;
-
             Ok((1 + n_results) as u32)
         }
         Err(err) => {
-            // Get the error value before modifying state.
             let error_val = state.error_object.take().unwrap_or_else(|| {
                 let r = state.gc.intern_string(err.to_string().as_bytes());
                 Val::Str(r)
             });
-
             state.close_upvalues(func_pos);
-
-            // Retrieve the handler from its GC-visible stack slot.
             let handler_from_stack = state.stack_get(handler_slot);
-
-            // Call the error handler BEFORE restoring ci, so it can see the
-            // full call stack (e.g. debug.traceback). Place the handler call
-            // above the current stack top to avoid clobbering error frames.
-            // PUC-Rio calls the handler via luaG_errormsg before longjmp.
+            // Call the handler before restoring ci, so it sees the full
+            // call stack (as `luaG_errormsg` does before the longjmp).
             let handler_pos = state.top;
             state.ensure_stack(handler_pos + 2);
             state.stack_set(handler_pos, handler_from_stack);
             state.stack_set(handler_pos + 1, error_val);
             state.top = handler_pos + 2;
-
-            let handler_result = state.call_function(handler_pos, 1);
-
-            let handler_ret = if handler_result.is_ok() {
+            let handler_ret = if state.call_function(handler_pos, 1).is_ok() {
                 state.stack_get(handler_pos)
             } else {
-                let msg = state.gc.intern_string(b"error in error handling");
-                Val::Str(msg)
+                Val::Str(state.gc.intern_string(b"error in error handling"))
             };
-
-            // NOW restore state (after handler has seen the full stack).
             state.ci = saved_ci;
             state.base = state.call_stack[state.ci].base;
             state.n_ccalls = saved_n_ccalls;
@@ -549,7 +427,6 @@ pub fn lua_xpcall(state: &mut LuaState) -> LuaResult<u32> {
             if state.ci < crate::vm::state::MAXCALLS {
                 state.ci_overflow = false;
             }
-
             state.stack_set(func_pos, Val::Bool(false));
             state.stack_set(func_pos + 1, handler_ret);
             state.top = func_pos + 2;
@@ -559,405 +436,399 @@ pub fn lua_xpcall(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// setmetatable / getmetatable
+// Metatables and raw access
 // ---------------------------------------------------------------------------
 
-/// Implements Lua's `setmetatable(table, metatable)`.
-///
-/// Sets the metatable for a table. The second argument must be nil or a table.
-/// If the current metatable has a `__metatable` field, raises an error.
-///
-/// Reference: `luaB_setmetatable` in `lbaselib.c`.
-pub fn lua_setmetatable(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("setmetatable", state, 2)?;
-    let table_val = arg(state, 0);
-    let mt_val = arg(state, 1);
-
-    let Val::Table(table_ref) = table_val else {
-        return Err(bad_argument("setmetatable", 1, "table expected"));
+/// `getmetatable(obj)`: `__metatable` if present, else the metatable.
+pub(crate) fn lua_getmetatable<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let v: Value<'_> = cx.arg(1)?;
+    let raw = v.to_val();
+    let gc = &mut cx.state().gc;
+    let mt = match raw {
+        Val::Table(r) => gc.tables.get(r).and_then(Table::metatable),
+        Val::Userdata(r) => gc.userdata.get(r).and_then(Userdata::metatable),
+        _ => gc.type_metatables[metatable::type_tag(raw)],
     };
+    let Some(mt) = mt else {
+        return Ok(cx.ret(Option::<f64>::None));
+    };
+    let result = get_metafield(gc, raw, b"__metatable").unwrap_or(Val::Table(mt));
+    Ok(cx.ret(result))
+}
 
-    // Validate second argument is nil or table.
-    let new_mt = match mt_val {
-        Val::Nil => None,
-        Val::Table(r) => Some(r),
-        _ => {
-            return Err(bad_argument("setmetatable", 2, "nil or table expected"));
+/// `setmetatable(table, metatable)`
+pub(crate) fn lua_setmetatable<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    // `lua_type(L, 2)`: an explicit nil is allowed, a missing argument
+    // (LUA_TNONE) is not.
+    let mt_arg = cx.arg_raw(2);
+    let t: STable<'_> = cx.arg(1)?;
+    let mt = match mt_arg {
+        Some(Val::Nil) => None,
+        Some(Val::Table(_)) => Some(cx.arg::<STable<'_>>(2)?),
+        _ => return Err(cx.state().arg_error(2, "nil or table expected")),
+    };
+    if get_metafield(&mut cx.state().gc, t.to_val(), b"__metatable").is_some() {
+        return Err(simple_error("cannot change a protected metatable"));
+    }
+    t.set_metatable(cx, mt)?;
+    Ok(cx.ret(t))
+}
+
+/// `rawequal(v1, v2)`
+pub(crate) fn lua_rawequal<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let a: Value<'_> = cx.arg(1)?;
+    let b: Value<'_> = cx.arg(2)?;
+    let gc = &cx.state().gc;
+    let eq = metatable::val_raw_equal(a.to_val(), b.to_val(), &gc.tables, &gc.string_arena);
+    Ok(cx.ret(eq))
+}
+
+/// `rawget(table, index)`
+pub(crate) fn lua_rawget<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let t: STable<'_> = cx.arg(1)?;
+    let k: Value<'_> = cx.arg(2)?;
+    let v: Val = t.raw_get(cx, k)?;
+    Ok(cx.ret(v))
+}
+
+/// `rawset(table, index, value)`
+pub(crate) fn lua_rawset<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let t: STable<'_> = cx.arg(1)?;
+    let k: Value<'_> = cx.arg(2)?;
+    let v: Value<'_> = cx.arg(3)?;
+    t.raw_set(cx, k, v)?;
+    Ok(cx.ret(t))
+}
+
+// ---------------------------------------------------------------------------
+// gcinfo, collectgarbage
+// ---------------------------------------------------------------------------
+
+/// `gcinfo()`: `lua_getgccount`, memory in use in Kbytes.
+pub(crate) fn lua_gcinfo<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let kb = cx.state().gc.gc_state.total_bytes >> 10;
+    Ok(cx.ret(kb))
+}
+
+/// `collectgarbage([opt [, arg]])`
+#[allow(clippy::cast_precision_loss, clippy::cast_sign_loss)]
+pub(crate) fn lua_collectgarbage<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    use crate::vm::gc::collector::{GCSTEPSIZE, GcPhase};
+    let opt: Option<Vec<u8>> = cx.arg(1)?;
+    let opt = opt.unwrap_or_else(|| b"collect".to_vec());
+    let ex = cx.arg::<Option<i32>>(2)?.unwrap_or(0);
+    let state = cx.state();
+    match opt
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(&opt[..], |e| &opt[..e])
+    {
+        b"stop" => {
+            state.gc.gc_state.gc_threshold = usize::MAX;
+            Ok(cx.ret(0))
         }
-    };
-
-    // Check for __metatable protection.
-    if let Some(existing_mt) = state.gc.tables.get(table_ref).and_then(Table::metatable) {
-        let key_ref = state.gc.intern_string(b"__metatable");
-        let has_protection = state
-            .gc
-            .tables
-            .get(existing_mt)
-            .is_some_and(|t| !t.get_str(key_ref, &state.gc.string_arena).is_nil());
-        if has_protection {
-            return Err(simple_error(
-                "cannot change a protected metatable".to_string(),
-            ));
+        b"restart" => {
+            state.gc.gc_state.gc_threshold = state.gc.gc_state.total_bytes;
+            Ok(cx.ret(0))
+        }
+        b"collect" => {
+            state.full_gc()?;
+            Ok(cx.ret(0))
+        }
+        b"count" => {
+            // `res + (lua_Number)b/1024`: Kbytes with the remainder.
+            let bytes = state.gc.gc_state.total_bytes;
+            Ok(cx.ret((bytes >> 10) as f64 + (bytes & 0x3ff) as f64 / 1024.0))
+        }
+        b"step" => {
+            // `lua_gc(LUA_GCSTEP)`: pretend `ex` Kbytes were allocated.
+            let a = (i64::from(ex) as u64) << 10;
+            let total = state.gc.gc_state.total_bytes as u64;
+            state.gc.gc_state.gc_threshold = if a <= total { (total - a) as usize } else { 0 };
+            while state.gc.gc_state.gc_threshold <= state.gc.gc_state.total_bytes {
+                let stepmul = i64::from(state.gc.gc_state.gc_stepmul);
+                let budget = if stepmul == 0 {
+                    i64::MAX / 2
+                } else {
+                    (GCSTEPSIZE as i64 / 100) * stepmul
+                };
+                state.gc.gc_state.gc_debt +=
+                    state.gc.gc_state.total_bytes as i64 - state.gc.gc_state.gc_threshold as i64;
+                if state.gc_step(budget)? {
+                    break;
+                }
+            }
+            let done = state.gc.gc_state.phase == GcPhase::Pause;
+            Ok(cx.ret(done))
+        }
+        b"setpause" => {
+            let old = std::mem::replace(&mut state.gc.gc_state.gc_pause, ex as u32);
+            Ok(cx.ret(old))
+        }
+        b"setstepmul" => {
+            let old = std::mem::replace(&mut state.gc.gc_state.gc_stepmul, ex as u32);
+            Ok(cx.ret(old))
+        }
+        other => {
+            let msg = format!("invalid option '{}'", String::from_utf8_lossy(other));
+            Err(cx.state().arg_error(1, &msg))
         }
     }
-
-    // Set the metatable.
-    if let Some(t) = state.gc.tables.get_mut(table_ref) {
-        t.set_metatable(new_mt);
-    }
-    // Write barrier: table was mutated (metatable field changed).
-    state.gc.barrier_back(table_ref);
-
-    // Return the table.
-    state.push(table_val);
-    Ok(1)
-}
-
-/// Implements Lua's `getmetatable(obj)`.
-///
-/// Returns the metatable of the object. If the metatable has a `__metatable`
-/// field, returns that field instead of the actual metatable.
-///
-/// Reference: `luaB_getmetatable` in `lbaselib.c`.
-pub fn lua_getmetatable(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("getmetatable", state, 1)?;
-    let val = arg(state, 0);
-
-    // Get the actual metatable.
-    let mt = match val {
-        Val::Table(r) => state.gc.tables.get(r).and_then(Table::metatable),
-        Val::Userdata(r) => state.gc.userdata.get(r).and_then(Userdata::metatable),
-        _ => state.gc.type_metatables[metatable::type_tag(val)],
-    };
-
-    let Some(mt_ref) = mt else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-
-    // Check for __metatable field.
-    if let Some(protection) = get_metafield(&mut state.gc, val, b"__metatable") {
-        state.push(protection);
-    } else {
-        state.push(Val::Table(mt_ref));
-    }
-
-    Ok(1)
 }
 
 // ---------------------------------------------------------------------------
-// rawget / rawset / rawequal
+// select, unpack, next, pairs, ipairs
 // ---------------------------------------------------------------------------
 
-/// Implements Lua's `rawget(table, index)`.
-///
-/// Gets a value from a table without invoking metamethods.
-/// Reference: `luaB_rawget` in `lbaselib.c`.
-pub fn lua_rawget(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("rawget", state, 2)?;
-    let table_val = arg(state, 0);
-    let key = arg(state, 1);
-
-    let Val::Table(table_ref) = table_val else {
-        return Err(bad_argument("rawget", 1, "table expected"));
-    };
-
-    let result = state
-        .gc
-        .tables
-        .get(table_ref)
-        .map_or(Val::Nil, |t| t.get(key, &state.gc.string_arena));
-    state.push(result);
-    Ok(1)
-}
-
-/// Implements Lua's `rawset(table, index, value)`.
-///
-/// Sets a value in a table without invoking metamethods.
-/// Reference: `luaB_rawset` in `lbaselib.c`.
-pub fn lua_rawset(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("rawset", state, 3)?;
-    let table_val = arg(state, 0);
-    let key = arg(state, 1);
-    let value = arg(state, 2);
-
-    let Val::Table(table_ref) = table_val else {
-        return Err(bad_argument("rawset", 1, "table expected"));
-    };
-
-    // Need to split the borrow: get table mutably, string_arena immutably.
-    // Since these are different arenas in gc, we access them via the public fields.
-    let table = state
-        .gc
-        .tables
-        .get_mut(table_ref)
-        .ok_or_else(|| bad_argument("rawset", 1, "invalid table"))?;
-    table.raw_set(key, value, &state.gc.string_arena)?;
-    // Write barrier: table was mutated.
-    state.gc.barrier_back(table_ref);
-
-    // Return the table.
-    state.push(table_val);
-    Ok(1)
-}
-
-/// Implements Lua's `rawequal(v1, v2)`.
-///
-/// Compares two values without invoking metamethods.
-/// Reference: `luaB_rawequal` in `lbaselib.c`.
-pub fn lua_rawequal(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("rawequal", state, 2)?;
-    let v1 = arg(state, 0);
-    let v2 = arg(state, 1);
-
-    let result = val_raw_equal(v1, v2, &state.gc.tables, &state.gc.string_arena);
-    state.push(Val::Bool(result));
-    Ok(1)
-}
-
-// ---------------------------------------------------------------------------
-// select
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `select(index, ...)`.
-///
-/// If `index` is the string "#", returns the number of extra arguments.
-/// Otherwise, returns all arguments from `index` onward.
+/// Implements Lua's `select(index, ...)`. Stays stack-style: it returns
+/// its own arguments in place.
 ///
 /// Reference: `luaB_select` in `lbaselib.c`.
-pub fn lua_select(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("select", state, 1)?;
-    let n = nargs(state);
-    let idx_val = arg(state, 0);
-
-    // Check for "#" selector.
-    if let Val::Str(r) = idx_val
-        && let Some(s) = state.gc.string_arena.get(r)
-        && s.data() == b"#"
+pub(crate) fn lua_select(state: &mut LuaState) -> LuaResult<u32> {
+    let n = nargs(state) as i64;
+    if let Some(Val::Str(r)) = arg_opt(state, 1)
+        && state
+            .gc
+            .string_arena
+            .get(r)
+            .is_some_and(|s| s.data().first() == Some(&b'#'))
     {
         #[allow(clippy::cast_precision_loss)]
-        let count = (n - 1) as f64;
-        state.push(Val::Num(count));
+        state.push(Val::Num((n - 1) as f64));
         return Ok(1);
     }
-
-    // Numeric index.
-    // Matches PUC-Rio's luaB_select: uses gettop (n) for clamping,
-    // not n-1, so select(1) with 0 extra args returns 0 results.
-    let Val::Num(idx_f) = idx_val else {
-        return Err(bad_argument("select", 1, "number or string expected"));
-    };
-    #[allow(clippy::cast_possible_truncation)]
-    let mut idx = idx_f as i64;
-    let n_i64 = n as i64;
-
-    if idx < 0 {
-        idx += n_i64; // PUC-Rio: i = n + i (n includes the index arg)
-    } else if idx > n_i64 {
-        idx = n_i64; // PUC-Rio: clamp to n
+    let mut i = i64::from(check_int(state, 1)?);
+    if i < 0 {
+        i += n;
+    } else if i > n {
+        i = n;
     }
-    if idx < 1 {
-        return Err(bad_argument("select", 1, "index out of range"));
+    if i < 1 {
+        return Err(state.arg_error(1, "index out of range"));
     }
-
-    // Return all arguments from idx onward.
-    // PUC-Rio: return n - i.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let result_count = (n_i64 - idx) as u32;
-    Ok(result_count)
+    Ok((n - i) as u32)
 }
 
-// ---------------------------------------------------------------------------
-// unpack
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `unpack(list, i, j)`.
-///
-/// Returns `list[i], list[i+1], ..., list[j]`.
-/// Default: `i=1`, `j=#list`.
-///
-/// Reference: `luaB_unpack` in `lbaselib.c`.
-pub fn lua_unpack(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("unpack", state, 1)?;
-    let list_val = arg(state, 0);
-    let i_val = arg(state, 1);
-    let j_val = arg(state, 2);
-
-    let Val::Table(table_ref) = list_val else {
-        return Err(bad_argument("unpack", 1, "table expected"));
+/// `unpack(list [, i [, j]])`
+pub(crate) fn lua_unpack<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let t: STable<'_> = cx.arg(1)?;
+    let i = i64::from(cx.arg::<Option<i32>>(2)?.unwrap_or(1));
+    let e = match cx.arg::<Option<Value<'_>>>(3)? {
+        Some(_) => i64::from(cx.arg::<i32>(3)?),
+        None => i64::from(t.len(cx)? as i32),
     };
-
-    #[allow(clippy::cast_possible_truncation)]
-    let i = match i_val {
-        Val::Num(n) => n as i64,
-        Val::Nil => 1,
-        _ => {
-            return Err(bad_argument("unpack", 2, "number expected"));
-        }
-    };
-
-    #[allow(clippy::cast_possible_truncation)]
-    let j = match j_val {
-        Val::Nil => {
-            // Default: #list (table length).
-            let table = state
-                .gc
-                .tables
-                .get(table_ref)
-                .ok_or_else(|| bad_argument("unpack", 1, "invalid table"))?;
-            table.len(&state.gc.string_arena) as i64
-        }
-        Val::Num(n) => n as i64,
-        _ => {
-            return Err(bad_argument("unpack", 3, "number expected"));
-        }
-    };
-
-    let n = j - i + 1;
+    let n = e - i + 1;
     if n <= 0 {
-        return Ok(0);
+        return Ok(Rets::none()); // empty range
     }
-
-    #[allow(clippy::cast_sign_loss)]
-    let n_usize = n as usize;
-    state.ensure_stack(state.top + n_usize);
-
-    for k in i..=j {
-        #[allow(clippy::cast_precision_loss)]
-        let key = Val::Num(k as f64);
-        let val = state
-            .gc
-            .tables
-            .get(table_ref)
-            .map_or(Val::Nil, |t| t.get(key, &state.gc.string_arena));
-        state.push(val);
+    check_stack(cx.nargs(), n as usize, "table too big to unpack")?;
+    for k in i..=e {
+        let v = t.raw_geti(cx, k);
+        cx.push_raw(v);
     }
-
-    Ok(n_usize as u32)
+    Ok(Rets::pushed(n as u32))
 }
 
-// ---------------------------------------------------------------------------
-// next / pairs / ipairs
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `next(table, key)`.
-///
-/// Returns the next key-value pair after `key` in the table.
-/// If `key` is nil, returns the first pair. Returns nil at end.
-///
-/// Reference: `luaB_next` in `lbaselib.c`.
-pub fn lua_next(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("next", state, 1)?;
-    let table_val = arg(state, 0);
-    let key = arg(state, 1); // defaults to nil if omitted
-
-    let Val::Table(table_ref) = table_val else {
-        return Err(bad_argument("next", 1, "table expected"));
-    };
-
-    let result = state
-        .gc
-        .tables
-        .get(table_ref)
-        .ok_or_else(|| bad_argument("next", 1, "invalid table"))?
-        .next(key, &state.gc.string_arena)?;
-
-    if let Some((k, v)) = result {
-        state.push(k);
-        state.push(v);
-        Ok(2)
-    } else {
-        state.push(Val::Nil);
-        Ok(1)
+/// `next(table [, index])`
+pub(crate) fn lua_next<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let t: STable<'_> = cx.arg(1)?;
+    let key = cx
+        .arg::<Option<Value<'_>>>(2)?
+        .map_or(Val::Nil, Value::to_val);
+    match t.next_raw(cx, key)? {
+        Some((k, v)) => Ok(cx.ret((k, v))),
+        None => Ok(cx.ret(Option::<f64>::None)),
     }
 }
 
-/// Implements Lua's `pairs(t)`.
-///
-/// Returns three values: the `next` function, the table, and nil.
-/// The generic `for` loop uses these to iterate over all key-value pairs.
+/// The function in upvalue 1 of the running C closure (`lua_upvalueindex(1)`).
+fn upvalue1(state: &LuaState) -> Val {
+    let func = state.stack_get(state.call_stack[state.ci].func);
+    match func {
+        Val::Function(r) => match state.gc.closures.get(r) {
+            Some(crate::vm::closure::Closure::Rust(rc)) => {
+                rc.upvalues.first().copied().unwrap_or(Val::Nil)
+            }
+            _ => Val::Nil,
+        },
+        _ => Val::Nil,
+    }
+}
+
+/// Implements Lua's `pairs(t)`: returns its upvalue (a `next` closure
+/// created with it), `t`, and nil.
 ///
 /// Reference: `luaB_pairs` in `lbaselib.c`.
-pub fn lua_pairs(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("pairs", state, 1)?;
-    let table_val = arg(state, 0);
-
-    let Val::Table(_) = table_val else {
-        return Err(bad_argument("pairs", 1, "table expected"));
-    };
-
-    // Push the `next` function. We look it up from globals.
-    let next_key = state.gc.intern_string(b"next");
-    let next_fn = state
-        .gc
-        .tables
-        .get(state.global)
-        .map_or(Val::Nil, |t| t.get_str(next_key, &state.gc.string_arena));
-    state.push(next_fn);
-    state.push(table_val);
+pub(crate) fn lua_pairs(state: &mut LuaState) -> LuaResult<u32> {
+    let t = check_table(state, 1)?;
+    let next = upvalue1(state);
+    state.push(next);
+    state.push(Val::Table(t));
     state.push(Val::Nil);
     Ok(3)
 }
 
-/// Internal iterator for `ipairs`. Called as `ipairsaux(t, i)`.
+/// `ipairsaux(t, i)`: `i + 1, t[i + 1]`, or nothing at the first nil.
+pub(crate) fn ipairs_aux<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    // `luaL_checkint(L, 2)` comes before `luaL_checktype(L, 1, ...)`.
+    let i = i64::from(cx.arg::<i32>(2)?) + 1;
+    let t: STable<'_> = cx.arg(1)?;
+    let v = t.raw_geti(cx, i);
+    if v.is_nil() {
+        return Ok(Rets::none());
+    }
+    Ok(cx.ret((i, v)))
+}
+
+/// Implements Lua's `ipairs(t)`: returns its upvalue (`ipairsaux`), `t`,
+/// and 0.
 ///
-/// Increments `i`, does `rawget(t, i+1)`, returns `(i+1, value)` or
-/// nothing if value is nil.
-fn ipairs_aux(state: &mut LuaState) -> LuaResult<u32> {
-    let table_val = arg(state, 0);
-    let idx_val = arg(state, 1);
+/// Reference: `luaB_ipairs` in `lbaselib.c`.
+pub(crate) fn lua_ipairs(state: &mut LuaState) -> LuaResult<u32> {
+    let t = check_table(state, 1)?;
+    let aux = upvalue1(state);
+    state.push(aux);
+    state.push(Val::Table(t));
+    state.push(Val::Num(0.0));
+    Ok(3)
+}
 
-    let Val::Table(table_ref) = table_val else {
-        return Err(bad_argument("ipairs", 1, "table expected"));
-    };
+// ---------------------------------------------------------------------------
+// getfenv / setfenv
+// ---------------------------------------------------------------------------
 
-    let Val::Num(idx_f) = idx_val else {
-        return Err(bad_argument("ipairs", 2, "number expected"));
-    };
-
-    let next_idx = idx_f + 1.0;
-    #[allow(clippy::cast_precision_loss)]
-    let key = Val::Num(next_idx);
-    let val = state
-        .gc
-        .tables
-        .get(table_ref)
-        .map_or(Val::Nil, |t| t.get(key, &state.gc.string_arena));
-
-    if val.is_nil() {
-        Ok(0)
-    } else {
-        state.push(Val::Num(next_idx));
-        state.push(val);
-        Ok(2)
+/// `getfunc`: the function argument 1 names, or the function at the stack
+/// level it names (default 1). `Ok(None)` means level 0 (this C function).
+fn getfunc(state: &LuaState) -> LuaResult<Val> {
+    use crate::stdlib::debug::{StackLevel, resolve_stack_level};
+    if let Some(f @ Val::Function(_)) = arg_opt(state, 1) {
+        return Ok(f);
+    }
+    let level = opt_int(state, 1, 1)?;
+    if level < 0 {
+        return Err(state.arg_error(1, "level must be non-negative"));
+    }
+    match resolve_stack_level(state, level as usize) {
+        Some(StackLevel::Real(ci_idx)) => Ok(state.stack_get(state.call_stack[ci_idx].func)),
+        Some(StackLevel::TailCall) => Err(simple_error(format!(
+            "no function environment for tail call at level {level}"
+        ))),
+        None => Err(state.arg_error(1, "invalid level")),
     }
 }
 
-/// Implements Lua's `ipairs(t)`.
-///
-/// Returns three values: an iterator function, the table, and 0.
-/// The iterator returns sequential integer keys 1, 2, 3, ... with
-/// their values, stopping at the first nil.
-///
-/// Reference: `luaB_ipairs` in `lbaselib.c`.
-pub fn lua_ipairs(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("ipairs", state, 1)?;
-    let table_val = arg(state, 0);
-
-    let Val::Table(_) = table_val else {
-        return Err(bad_argument("ipairs", 1, "table expected"));
+/// The environment of `f`, or the thread's globals for C functions.
+fn func_env(state: &LuaState, f: Val) -> Val {
+    let env = match f {
+        Val::Function(r) => match state.gc.closures.get(r) {
+            Some(crate::vm::closure::Closure::Lua(lc)) => Some(lc.env),
+            _ => None,
+        },
+        _ => None,
     };
+    Val::Table(env.unwrap_or(state.global))
+}
 
-    // Create the ipairs_aux closure and push it.
-    let closure = crate::vm::closure::Closure::Rust(crate::vm::closure::RustClosure::new(
-        ipairs_aux,
-        "ipairs_aux",
-    ));
-    let closure_ref = state.gc.alloc_closure(closure);
-    state.push(Val::Function(closure_ref));
-    state.push(table_val);
-    state.push(Val::Num(0.0));
-    Ok(3)
+/// Implements Lua's `getfenv([f])`.
+///
+/// Reference: `luaB_getfenv` in `lbaselib.c`.
+pub(crate) fn lua_getfenv(state: &mut LuaState) -> LuaResult<u32> {
+    let f = getfunc(state)?;
+    let env = func_env(state, f);
+    state.push(env);
+    Ok(1)
+}
+
+/// Implements Lua's `setfenv(f, table)`.
+///
+/// Reference: `luaB_setfenv` in `lbaselib.c`.
+pub(crate) fn lua_setfenv(state: &mut LuaState) -> LuaResult<u32> {
+    let new_env = check_table(state, 2)?;
+    let f = getfunc(state)?;
+    // `lua_isnumber(L, 1) && lua_tonumber(L, 1) == 0`: the current thread.
+    let is_zero = match arg_opt(state, 1) {
+        Some(v @ (Val::Num(_) | Val::Str(_))) => {
+            execute::coerce_to_number(v, &state.gc) == Some(0.0)
+        }
+        _ => false,
+    };
+    if is_zero {
+        state.global = new_env;
+        return Ok(0);
+    }
+    let is_lua = match f {
+        Val::Function(r) => state
+            .gc
+            .closures
+            .get(r)
+            .is_some_and(crate::vm::closure::Closure::is_lua),
+        _ => false,
+    };
+    let Val::Function(r) = f else {
+        return Err(simple_error(
+            "'setfenv' cannot change environment of given object",
+        ));
+    };
+    if !is_lua {
+        return Err(simple_error(
+            "'setfenv' cannot change environment of given object",
+        ));
+    }
+    state.gc.set_closure_env(r, new_env);
+    state.push(f);
+    Ok(1)
+}
+
+// ---------------------------------------------------------------------------
+// newproxy
+// ---------------------------------------------------------------------------
+
+/// Implements Lua's `newproxy([boolean or proxy])`. Upvalue 1 is a weak
+/// table of the metatables `newproxy` created, as in `luaopen_base`.
+///
+/// Reference: `luaB_newproxy` in `lbaselib.c`.
+pub(crate) fn lua_newproxy(state: &mut LuaState) -> LuaResult<u32> {
+    let a = arg(state, 1);
+    let weak = match upvalue1(state) {
+        Val::Table(t) => Some(t),
+        _ => None,
+    };
+    let ud_ref = state.gc.alloc_userdata(Userdata::new(Box::new(())));
+    // Anchor the proxy on the stack before allocating anything else.
+    state.push(Val::Userdata(ud_ref));
+    let mt = if !a.is_truthy() {
+        None
+    } else if matches!(a, Val::Bool(_)) {
+        let mt = state.gc.alloc_table(Table::new());
+        if let Some(w) = weak {
+            let strings = &state.gc.string_arena;
+            if let Some(t) = state.gc.tables.get_mut(w) {
+                t.raw_set(Val::Table(mt), Val::Bool(true), strings)?;
+            }
+            state.gc.barrier_back(w);
+        }
+        Some(mt)
+    } else {
+        // A proxy made by newproxy: share its metatable.
+        let other_mt = match a {
+            Val::Userdata(r) => state.gc.userdata.get(r).and_then(Userdata::metatable),
+            _ => None,
+        };
+        let valid = match (other_mt, weak) {
+            (Some(m), Some(w)) => state
+                .gc
+                .tables
+                .get(w)
+                .is_some_and(|t| t.get(Val::Table(m), &state.gc.string_arena).is_truthy()),
+            _ => false,
+        };
+        if !valid {
+            return Err(state.arg_error(1, "boolean or proxy expected"));
+        }
+        other_mt
+    };
+    state.gc.set_userdata_metatable(ud_ref, mt);
+    Ok(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -966,144 +837,87 @@ pub fn lua_ipairs(state: &mut LuaState) -> LuaResult<u32> {
 
 /// Implements Lua's `loadstring(string [, chunkname])`.
 ///
-/// Compiles a string as a Lua chunk. Returns the compiled function on success,
-/// or nil + error message on failure.
-///
 /// Reference: `luaB_loadstring` in `lbaselib.c`.
-pub fn lua_loadstring(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("loadstring", state, 1)?;
-    let src_val = arg(state, 0);
-    let name_val = arg(state, 1);
-
-    let Val::Str(src_ref) = src_val else {
-        return Err(bad_argument("loadstring", 1, "string expected"));
+pub(crate) fn lua_loadstring(state: &mut LuaState) -> LuaResult<u32> {
+    let source = match arg_opt(state, 1) {
+        Some(Val::Str(r)) => state
+            .gc
+            .string_arena
+            .get(r)
+            .map(|s| s.data().to_vec())
+            .unwrap_or_default(),
+        Some(v @ Val::Num(_)) => format!("{v}").into_bytes(),
+        _ => return Err(state.type_error(1, "string")),
     };
+    // The chunk name defaults to the source itself.
+    let name = opt_string(state, 2)?.unwrap_or_else(|| source.clone());
+    let name = String::from_utf8_lossy(&name).into_owned();
+    load_string_impl(state, &source, &name)
+}
 
-    let source = state
-        .gc
-        .string_arena
-        .get(src_ref)
-        .map(|s| s.data().to_vec())
-        .unwrap_or_default();
-
-    // Chunk name: defaults to the source string itself.
-    let chunk_name = if let Val::Str(r) = name_val {
-        state.gc.string_arena.get(r).map_or_else(
-            || String::from_utf8_lossy(&source).into_owned(),
-            |s| String::from_utf8_lossy(s.data()).into_owned(),
-        )
-    } else {
-        String::from_utf8_lossy(&source).into_owned()
-    };
-
-    load_string_impl(state, &source, &chunk_name)
+/// Reads a file for `luaL_loadfile`: the contents and chunk name, or the
+/// `"cannot open <name>"` message.
+fn read_chunk_file(fname: Option<&[u8]>) -> Result<(Vec<u8>, String), String> {
+    match fname {
+        None => {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("cannot read stdin: {}", strerror(&e)))?;
+            Ok((buf, "=stdin".to_string()))
+        }
+        Some(f) => {
+            let f = f.iter().position(|&b| b == 0).map_or(f, |end| &f[..end]);
+            let name = String::from_utf8_lossy(f).into_owned();
+            let contents = std::fs::read(&name)
+                .map_err(|e| format!("cannot open {name}: {}", strerror(&e)))?;
+            Ok((contents, format!("@{name}")))
+        }
+    }
 }
 
 /// Implements Lua's `loadfile([filename])`.
 ///
-/// Reads and compiles a Lua file. If no filename is given, reads from stdin.
-/// Returns the compiled function on success, or nil + error message on failure.
-///
 /// Reference: `luaB_loadfile` in `lbaselib.c`.
-pub fn lua_loadfile(state: &mut LuaState) -> LuaResult<u32> {
-    let filename_val = arg(state, 0);
-
-    let source = if filename_val.is_nil() {
-        // Read from stdin as bytes.
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if std::io::stdin().read_to_end(&mut buf).is_err() {
+pub(crate) fn lua_loadfile(state: &mut LuaState) -> LuaResult<u32> {
+    let fname = opt_string(state, 1)?;
+    match read_chunk_file(fname.as_deref()) {
+        Ok((source, name)) => load_string_impl(state, &source, &name),
+        Err(msg) => {
             state.push(Val::Nil);
-            let msg = state.gc.intern_string(b"cannot read stdin");
-            state.push(Val::Str(msg));
-            return Ok(2);
+            let m = state.gc.intern_string(msg.as_bytes());
+            state.push(Val::Str(m));
+            Ok(2)
         }
-        (buf, "=stdin".to_string())
-    } else {
-        let Val::Str(r) = filename_val else {
-            return Err(bad_argument("loadfile", 1, "string expected"));
-        };
-        let filename = state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| String::from_utf8_lossy(s.data()).into_owned())
-            .unwrap_or_default();
-
-        match std::fs::read(&filename) {
-            Ok(contents) => (contents, format!("@{filename}")),
-            Err(e) => {
-                state.push(Val::Nil);
-                let msg = state
-                    .gc
-                    .intern_string(format!("cannot open {filename}: {e}").as_bytes());
-                state.push(Val::Str(msg));
-                return Ok(2);
-            }
-        }
-    };
-
-    load_string_impl(state, &source.0, &source.1)
+    }
 }
 
-/// Implements Lua's `dofile([filename])`.
-///
-/// Reads, compiles, and executes a Lua file. Unlike `loadfile`, raises
-/// errors instead of returning nil+msg. Returns all values from the chunk.
+/// Implements Lua's `dofile([filename])`: errors propagate.
 ///
 /// Reference: `luaB_dofile` in `lbaselib.c`.
-pub fn lua_dofile(state: &mut LuaState) -> LuaResult<u32> {
-    let filename_val = arg(state, 0);
-
-    let (source, chunk_name) = if filename_val.is_nil() {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut buf)
-            .map_err(|e| simple_error(format!("cannot read stdin: {e}")))?;
-        (buf, "=stdin".to_string())
-    } else {
-        let Val::Str(r) = filename_val else {
-            return Err(bad_argument("dofile", 1, "string expected"));
-        };
-        let filename = state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| String::from_utf8_lossy(s.data()).into_owned())
-            .unwrap_or_default();
-
-        let contents = std::fs::read(&filename)
-            .map_err(|e| simple_error(format!("cannot open {filename}: {e}")))?;
-        (contents, format!("@{filename}"))
-    };
-
-    // Compile or undump the source.
-    let proto = crate::compile_or_undump(&source, &chunk_name)?;
-
-    // Patch string constants.
-    let mut proto =
-        crate::vm::proto::ProtoRef::try_unwrap(proto).unwrap_or_else(|rc| (*rc).clone());
-    crate::patch_string_constants(&mut proto, &mut state.gc);
-    let proto = crate::vm::proto::ProtoRef::new(proto);
-
-    // Create closure with the current global table as environment.
-    let lua_cl = crate::vm::closure::LuaClosure::new(proto, state.global);
-    let closure_ref = state
-        .gc
-        .alloc_closure(crate::vm::closure::Closure::Lua(lua_cl));
-
-    // Set up the call.
+pub(crate) fn lua_dofile(state: &mut LuaState) -> LuaResult<u32> {
+    let fname = opt_string(state, 1)?;
+    let (source, chunk_name) = read_chunk_file(fname.as_deref()).map_err(simple_error)?;
     let call_base = state.top;
-    state.ensure_stack(call_base + 2);
-    state.stack_set(call_base, Val::Function(closure_ref));
-    state.top = call_base + 1;
-
+    if load_string_impl(state, &source, &chunk_name)? != 1 {
+        // nil + message: raise the message (`lua_error`).
+        let msg = state.stack_get(state.top - 1);
+        state.top = call_base;
+        state.error_object = Some(msg);
+        let text = match msg {
+            Val::Str(r) => state
+                .gc
+                .string_arena
+                .get(r)
+                .map(|s| String::from_utf8_lossy(s.data()).into_owned())
+                .unwrap_or_default(),
+            _ => format!("{msg}"),
+        };
+        return Err(simple_error(text));
+    }
     state.call_function(call_base, LUA_MULTRET)?;
-
-    // Return all results.
-    let n_results = state.top - call_base;
-    Ok(n_results as u32)
+    Ok((state.top - call_base) as u32)
 }
 
 /// Calls the Lua reader function once and returns its result as bytes.
@@ -1153,22 +967,14 @@ fn call_load_reader(state: &mut LuaState, func_val: Val) -> Result<Option<Vec<u8
 /// the lexer -> parser -> codegen pipeline.
 ///
 /// Reference: `luaB_load` in `lbaselib.c`.
-pub fn lua_load(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("load", state, 1)?;
-    let func_val = arg(state, 0);
-    let name_val = arg(state, 1);
-
-    if !matches!(func_val, Val::Function(_)) {
-        return Err(bad_argument("load", 1, "function expected"));
-    }
-
-    let chunk_name = if let Val::Str(r) = name_val {
-        state.gc.string_arena.get(r).map_or_else(
-            || "=(load)".to_string(),
-            |s| String::from_utf8_lossy(s.data()).to_string(),
-        )
-    } else {
-        "=(load)".to_string()
+pub(crate) fn lua_load(state: &mut LuaState) -> LuaResult<u32> {
+    // `luaL_optstring(L, 2, "=(load)")` comes before the type check.
+    let chunk_name = opt_string(state, 2)?.map_or_else(
+        || "=(load)".to_string(),
+        |s| String::from_utf8_lossy(&s).into_owned(),
+    );
+    let Some(func_val @ Val::Function(_)) = arg_opt(state, 1) else {
+        return Err(state.type_error(1, "function"));
     };
 
     // Save state for error recovery (reader calls may modify the call stack).
@@ -1356,346 +1162,4 @@ fn load_string_impl(state: &mut LuaState, source: &[u8], name: &str) -> LuaResul
             Ok(2)
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// collectgarbage
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `collectgarbage([opt [, arg]])`.
-///
-/// GC control interface. Until Phase 7 (GC collector), most operations
-/// are stubs that return 0.
-///
-/// Reference: `luaB_collectgarbage` in `lbaselib.c`.
-pub fn lua_collectgarbage(state: &mut LuaState) -> LuaResult<u32> {
-    let opt_val = arg(state, 0);
-
-    let opt = if opt_val.is_nil() {
-        "collect"
-    } else if let Val::Str(r) = opt_val {
-        // We need to match the string. Extract it temporarily.
-        let s = state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| String::from_utf8_lossy(s.data()).to_string())
-            .unwrap_or_default();
-        // Match against known options.
-        return collectgarbage_dispatch(state, &s);
-    } else {
-        return Err(bad_argument("collectgarbage", 1, "string expected"));
-    };
-
-    collectgarbage_dispatch(state, opt)
-}
-
-fn collectgarbage_dispatch(state: &mut LuaState, opt: &str) -> LuaResult<u32> {
-    match opt {
-        "collect" => {
-            state.full_gc()?;
-            state.push(Val::Num(0.0));
-            Ok(1)
-        }
-        "stop" => {
-            // PUC-Rio sets GCthreshold = MAX_LUMEM, preventing auto-GC.
-            // A subsequent full GC (collectgarbage()) resets the threshold
-            // via setthreshold(), re-enabling auto-GC.
-            state.gc.gc_state.gc_threshold = usize::MAX;
-            state.push(Val::Num(0.0));
-            Ok(1)
-        }
-        "restart" => {
-            // PUC-Rio sets GCthreshold = totalbytes, triggering auto-GC
-            // on the next allocation.
-            state.gc.gc_state.gc_threshold = state.gc.gc_state.total_bytes;
-            state.push(Val::Num(0.0));
-            Ok(1)
-        }
-        "count" => {
-            let bytes = state.gc.gc_state.total_bytes;
-            let kb = bytes as f64 / 1024.0;
-            // PUC-Rio returns KB as first result, remainder bytes as second.
-            state.push(Val::Num(kb));
-            state.push(Val::Num((bytes % 1024) as f64));
-            Ok(2)
-        }
-        "step" => {
-            // Perform incremental GC work. The argument (data) controls how
-            // much work: `(data << 10)` bytes worth of allocation are simulated.
-            // Returns true if a full cycle completed.
-            //
-            // Reference: `lua_gc(LUA_GCSTEP)` in `lapi.c`.
-            use crate::vm::gc::collector::{GCSTEPSIZE, GcPhase};
-
-            let data_val = arg(state, 1);
-            let data = match data_val {
-                Val::Num(n) => n as u64,
-                _ => 0,
-            };
-
-            // Simulate allocation debt: (data << 10) bytes.
-            let simulated_alloc = data << 10;
-            if simulated_alloc <= state.gc.gc_state.total_bytes as u64 {
-                state.gc.gc_state.gc_threshold =
-                    state.gc.gc_state.total_bytes - simulated_alloc as usize;
-            } else {
-                state.gc.gc_state.gc_threshold = 0;
-            }
-
-            // Run luaC_step-equivalent while threshold is exceeded.
-            while state.gc.gc_state.gc_threshold <= state.gc.gc_state.total_bytes {
-                // Compute budget: (GCSTEPSIZE/100) * stepmul.
-                let stepmul = i64::from(state.gc.gc_state.gc_stepmul);
-                let budget = if stepmul == 0 {
-                    i64::MAX / 2
-                } else {
-                    (GCSTEPSIZE as i64 / 100) * stepmul
-                };
-                // Accumulate debt (PUC-Rio: gcdept += totalbytes - GCthreshold).
-                state.gc.gc_state.gc_debt +=
-                    state.gc.gc_state.total_bytes as i64 - state.gc.gc_state.gc_threshold as i64;
-                let completed = state.gc_step(budget)?;
-                if completed {
-                    break;
-                }
-                // gc_step already adjusted gc_threshold on partial cycle,
-                // so the while condition will exit.
-            }
-
-            let completed = state.gc.gc_state.phase == GcPhase::Pause;
-            state.push(Val::Bool(completed));
-            Ok(1)
-        }
-        "setpause" => {
-            let arg_val = arg(state, 1);
-            let new_pause = match arg_val {
-                Val::Num(n) => n as u32,
-                _ => 200,
-            };
-            let old = state.gc.gc_state.gc_pause;
-            state.gc.gc_state.gc_pause = new_pause;
-            state.push(Val::Num(f64::from(old)));
-            Ok(1)
-        }
-        "setstepmul" => {
-            let arg_val = arg(state, 1);
-            let new_mul = match arg_val {
-                Val::Num(n) => n as u32,
-                _ => 200,
-            };
-            let old = state.gc.gc_state.gc_stepmul;
-            state.gc.gc_state.gc_stepmul = new_mul;
-            state.push(Val::Num(f64::from(old)));
-            Ok(1)
-        }
-        _ => Err(bad_argument(
-            "collectgarbage",
-            1,
-            &format!("invalid option '{opt}'"),
-        )),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// setfenv / getfenv
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `getfenv([f])`.
-///
-/// Returns the environment table of a function. If `f` is a number,
-/// returns the environment of the function at that stack level.
-/// Default level is 1 (the calling function).
-///
-/// Reference: `luaB_getfenv` in `lbaselib.c`.
-pub fn lua_getfenv(state: &mut LuaState) -> LuaResult<u32> {
-    let val = arg(state, 0);
-
-    // Default: level 1.
-    let func_val = match val {
-        Val::Nil => get_func_at_level(state, 1)?,
-        Val::Num(n) => {
-            #[allow(clippy::cast_possible_truncation)]
-            let level = n as i64;
-            if level == 0 {
-                // Level 0: return the thread's global environment.
-                state.push(Val::Table(state.global));
-                return Ok(1);
-            }
-            get_func_at_level(state, level as u32)?
-        }
-        Val::Function(_) => val,
-        _ => {
-            return Err(bad_argument("getfenv", 1, "number or function expected"));
-        }
-    };
-
-    // For Rust functions, return the global environment.
-    // For Lua functions, return the closure's environment.
-    if let Val::Function(r) = func_val {
-        let env = state.gc.closures.get(r).map(|cl| match cl {
-            crate::vm::closure::Closure::Lua(lua_cl) => lua_cl.env,
-            crate::vm::closure::Closure::Rust(_) => state.global,
-        });
-        state.push(Val::Table(env.unwrap_or(state.global)));
-    } else {
-        state.push(Val::Table(state.global));
-    }
-    Ok(1)
-}
-
-/// Implements Lua's `setfenv(f, table)`.
-///
-/// Sets the environment table of a function. `f` can be a function or
-/// a stack level number. Level 0 changes the thread's global environment.
-///
-/// Reference: `luaB_setfenv` in `lbaselib.c`.
-pub fn lua_setfenv(state: &mut LuaState) -> LuaResult<u32> {
-    check_args("setfenv", state, 2)?;
-    let f_val = arg(state, 0);
-    let table_val = arg(state, 1);
-
-    let Val::Table(new_env) = table_val else {
-        return Err(bad_argument("setfenv", 2, "table expected"));
-    };
-
-    match f_val {
-        Val::Num(n) => {
-            #[allow(clippy::cast_possible_truncation)]
-            let level = n as i64;
-            if level == 0 {
-                // Change thread's global environment.
-                state.global = new_env;
-                return Ok(0);
-            }
-
-            // Get the function at this stack level and set its env.
-            let func_val = get_func_at_level(state, level as u32)?;
-            set_func_env(state, func_val, new_env)?;
-            state.push(func_val);
-            Ok(1)
-        }
-        Val::Function(_) => {
-            set_func_env(state, f_val, new_env)?;
-            state.push(f_val);
-            Ok(1)
-        }
-        _ => Err(bad_argument("setfenv", 1, "number or function expected")),
-    }
-}
-
-/// Gets the function value at the given call stack level.
-///
-/// Level 1 = the direct caller, level 2 = its caller, etc.
-/// Uses tail-call-aware level resolution matching PUC-Rio's
-/// `lua_getstack`.
-fn get_func_at_level(state: &LuaState, level: u32) -> LuaResult<Val> {
-    use crate::stdlib::debug::{StackLevel, resolve_stack_level};
-
-    match resolve_stack_level(state, level as usize) {
-        Some(StackLevel::Real(ci_idx)) => {
-            let func_idx = state.call_stack[ci_idx].func;
-            Ok(state.stack_get(func_idx))
-        }
-        Some(StackLevel::TailCall) => {
-            // Tail call virtual frames have no function -- error.
-            Err(bad_argument(
-                "getfenv",
-                1,
-                &format!("invalid level {level}"),
-            ))
-        }
-        None => Err(bad_argument(
-            "getfenv",
-            1,
-            &format!("invalid level {level}"),
-        )),
-    }
-}
-
-/// Sets the environment of a function value.
-fn set_func_env(
-    state: &mut LuaState,
-    func_val: Val,
-    new_env: crate::vm::gc::arena::GcRef<Table>,
-) -> LuaResult<()> {
-    let Val::Function(closure_ref) = func_val else {
-        return Err(simple_error(
-            "'setfenv' cannot change environment of given object".to_string(),
-        ));
-    };
-
-    let cl = state.gc.closures.get_mut(closure_ref).ok_or_else(|| {
-        simple_error("'setfenv' cannot change environment of given object".to_string())
-    })?;
-
-    match cl {
-        crate::vm::closure::Closure::Lua(lua_cl) => {
-            lua_cl.env = new_env;
-            Ok(())
-        }
-        crate::vm::closure::Closure::Rust(_) => Err(simple_error(
-            "'setfenv' cannot change environment of given object".to_string(),
-        )),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// newproxy
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's `newproxy([boolean])`.
-///
-/// Creates a zero-size userdata. If `true` is passed, attaches an empty
-/// metatable. This is an undocumented but present function in Lua 5.1.1.
-///
-/// Creates a zero-size userdata. With `true` argument, attaches an empty
-/// metatable. With another proxy as argument, shares its metatable.
-///
-/// Reference: `luaB_newproxy` in `lbaselib.c`.
-pub fn lua_newproxy(state: &mut LuaState) -> LuaResult<u32> {
-    let arg_val = arg(state, 0);
-
-    // Create a zero-size userdata.
-    let ud = Userdata::new(Box::new(()));
-    let ud_ref = state.gc.alloc_userdata(ud);
-
-    if arg_val == Val::Bool(true) {
-        // Attach an empty metatable.
-        let mt = state.gc.alloc_table(Table::new());
-        if let Some(u) = state.gc.userdata.get_mut(ud_ref) {
-            u.set_metatable(Some(mt));
-        }
-    } else if let Val::Userdata(other_ref) = arg_val {
-        // Share the metatable from an existing proxy.
-        let other_mt = state
-            .gc
-            .userdata
-            .get(other_ref)
-            .and_then(Userdata::metatable);
-        if let (Some(mt), Some(u)) = (other_mt, state.gc.userdata.get_mut(ud_ref)) {
-            u.set_metatable(Some(mt));
-        }
-    }
-
-    state.push(Val::Userdata(ud_ref));
-    Ok(1)
-}
-
-// ---------------------------------------------------------------------------
-// gcinfo (deprecated)
-// ---------------------------------------------------------------------------
-
-/// Implements Lua's deprecated `gcinfo()`.
-///
-/// Returns the total memory in use (in Kbytes).
-/// Equivalent to `collectgarbage("count")` but returns an integer.
-///
-/// Reference: `luaB_gcinfo` in `lbaselib.c`.
-pub fn lua_gcinfo(state: &mut LuaState) -> LuaResult<u32> {
-    let bytes = state.gc.estimate_memory();
-    let kb = bytes as f64 / 1024.0;
-    #[allow(clippy::cast_possible_truncation)]
-    state.push(Val::Num(f64::from(kb.floor() as i32)));
-    Ok(1)
 }

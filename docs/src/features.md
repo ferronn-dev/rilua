@@ -546,14 +546,17 @@ but correspond to the C API provided by PUC-Rio Lua.
 | Feature | rilua | Notes |
 |---------|:-----:|-------|
 | `Lua` struct (state ownership) | ✓ | Main VM state |
-| `IntoLua` / `FromLua` traits | ✓ | Type-safe value conversion |
+| `Scope` with rooted handles | ✓ | Handles stay alive and cannot escape the scope |
+| `IntoValue` / `FromValue` / `FromArg` traits | ✓ | Type-safe value conversion |
 | `Table` handle | ✓ | Read/write table fields |
 | `Function` handle | ✓ | Call Lua functions from Rust |
-| `Thread` handle | ✓ | Coroutine manipulation |
-| `AnyUserData` handle | ✓ | Typed Rust data in Lua |
+| `Thread` handle | ✓ | Coroutine status |
+| `Userdata` handle | ✓ | Typed Rust data in Lua |
+| `Global<T>` | ✓ | Handle that outlives a scope |
+| Native functions | ✓ | `native!` statics and capturing closures |
 | `StdLib` bitflags | ✓ | Selective library loading |
 | `LuaResult<T>` error handling | ✓ | Result-based (no longjmp) |
-| `Lua::load()` / `Lua::load_bytes()` | ✓ | Load and compile chunks |
+| `Scope::load()` / `Scope::load_file()` | ✓ | Load and compile chunks |
 | `Lua::gc_collect()` etc. | ✓ | GC control from Rust |
 | Registry table | ✓ | Global storage for host |
 

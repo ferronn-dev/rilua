@@ -336,7 +336,7 @@ fn next_name<'a>(tokens: &mut &[&'a str]) -> &'a str {
 }
 
 /// Consume the next token as an index (PUC-Rio's `getindex_aux`).
-/// Handles G, E, R, U<n>, `.` (pop from stack), and plain integers.
+/// Handles G, E, R, `U<n>`, `.` (pop from stack), and plain integers.
 fn next_index(tokens: &mut &[&str], state: &mut LuaState) -> SpecialIndex {
     let tok = if tokens.is_empty() {
         "0"
@@ -439,6 +439,7 @@ fn run_testc_program(
                 };
 
                 let closure = Closure::Rust(RustClosure {
+                    native: None,
                     func: t_testc,
                     upvalues,
                     name: "testC_closure".to_string(),
@@ -669,8 +670,10 @@ fn run_testc_program(
                 if let Val::Function(r) = val {
                     if let Some(Closure::Rust(rc)) = state.gc.closures.get(r) {
                         let func = rc.func;
+                        let native = rc.native.clone();
                         let name = rc.name.clone();
                         let new_cl = Closure::Rust(RustClosure {
+                            native,
                             func,
                             upvalues: Vec::new(),
                             name,

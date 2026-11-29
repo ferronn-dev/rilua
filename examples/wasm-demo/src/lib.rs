@@ -1,8 +1,6 @@
+use rilua::scope::{Function, Rets, Scope, Variadic};
+use rilua::{Lua, LuaResult, StdLib};
 use std::cell::RefCell;
-use std::fmt::Write as _;
-
-use rilua::{Lua, LuaApiMut, LuaResult, StdLib, Val};
-use rilua::vm::state::LuaState;
 use wasm_bindgen::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -28,45 +26,21 @@ fn take_output() -> String {
 // Custom print — mirrors rilua's lua_print but writes to OUTPUT buffer
 // ---------------------------------------------------------------------------
 
-fn wasm_print(state: &mut LuaState) -> LuaResult<u32> {
-    let base = state.base;
-    let top = state.top;
-    let n = top.saturating_sub(base);
-
+fn wasm_print<'s>(cx: &mut Scope<'s>) -> LuaResult<Rets<'s>> {
+    // Like `luaB_print`: convert each argument with the global `tostring`.
+    let Variadic(args) = cx.args()?;
+    let tostring: Function<'_> = cx.globals().get(cx, "tostring")?;
     let mut line = String::new();
-    for i in 0..n {
+    for (i, v) in args.into_iter().enumerate() {
         if i > 0 {
             line.push('\t');
         }
-        let val = state.stack_get(base + i);
-        match val {
-            Val::Nil => line.push_str("nil"),
-            Val::Bool(b) => {
-                if b {
-                    line.push_str("true");
-                } else {
-                    line.push_str("false");
-                }
-            }
-            Val::Str(r) => {
-                if let Some(s) = state.gc.string_arena.get(r) {
-                    // Lua strings can contain arbitrary bytes; lossy conversion
-                    // is acceptable for display in a browser.
-                    let text = String::from_utf8_lossy(s.data());
-                    line.push_str(&text);
-                } else {
-                    line.push_str("string: ???");
-                }
-            }
-            _ => {
-                let _ = write!(line, "{val}");
-            }
-        }
+        let s: String = tostring.call(cx, v)?;
+        line.push_str(&s);
     }
     line.push('\n');
     push_output(&line);
-
-    Ok(0)
+    Ok(Rets::none())
 }
 
 // ---------------------------------------------------------------------------
@@ -91,7 +65,11 @@ pub fn eval_lua(code: &str) -> String {
     };
 
     // Replace print with our capturing version.
-    if let Err(e) = lua.register_function("print", wasm_print) {
+    let registered = lua.scope(|cx| {
+        let print = cx.create_static(rilua::native!(wasm_print));
+        cx.globals().set(cx, "print", print)
+    });
+    if let Err(e) = registered {
         return format!("[init error] {e}");
     }
 

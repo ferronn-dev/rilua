@@ -6,7 +6,22 @@
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use rilua::compiler::codegen;
-use rilua::{Lua, LuaApiMut, StdLib, Val};
+use rilua::scope::{Global, LuaStr};
+use rilua::{Lua, StdLib};
+
+/// Interns `names` and keeps them alive for the benchmark's duration.
+fn pin_strings(lua: &mut Lua, names: &[String]) -> Vec<Global<LuaStr<'static>>> {
+    lua.scope(|cx| {
+        Ok(names
+            .iter()
+            .map(|n| {
+                let s = cx.create_string(n);
+                Global::new(cx, s)
+            })
+            .collect())
+    })
+    .expect("intern failed")
+}
 
 // ---------------------------------------------------------------------------
 // State creation
@@ -248,10 +263,14 @@ fn bench_string_interning(c: &mut Criterion) {
     group.bench_function("intern_unique_1k", |b| {
         let mut lua = Lua::new_empty();
         b.iter(|| {
-            for i in 0..1000 {
-                let s = format!("unique_string_{i}");
-                black_box(lua.create_string(s.as_bytes()));
-            }
+            lua.scope(|cx| {
+                for i in 0..1000 {
+                    let s = format!("unique_string_{i}");
+                    black_box(cx.create_string(s));
+                }
+                Ok(())
+            })
+            .expect("scope failed");
         });
     });
 
@@ -259,15 +278,16 @@ fn bench_string_interning(c: &mut Criterion) {
     group.bench_function("intern_dedup_1k", |b| {
         let mut lua = Lua::new_empty();
         // Pre-intern the strings.
-        for i in 0..100 {
-            let s = format!("dedup_{i}");
-            lua.create_string(s.as_bytes());
-        }
         let keys: Vec<String> = (0..100).map(|i| format!("dedup_{i}")).collect();
+        let _interned = pin_strings(&mut lua, &keys);
         b.iter(|| {
-            for key in &keys {
-                black_box(lua.create_string(key.as_bytes()));
-            }
+            lua.scope(|cx| {
+                for key in &keys {
+                    black_box(cx.create_string(key));
+                }
+                Ok(())
+            })
+            .expect("scope failed");
         });
     });
 
@@ -285,31 +305,33 @@ fn bench_table_ops(c: &mut Criterion) {
     group.bench_function("raw_set_int_1k", |b| {
         let mut lua = Lua::new_empty();
         b.iter(|| {
-            let table = lua.create_table();
-            for i in 1..=1000 {
-                lua.table_raw_set(&table, Val::Num(f64::from(i)), Val::Num(f64::from(i)))
-                    .expect("raw_set failed");
-            }
-            black_box(table);
+            lua.scope(|cx| {
+                let table = cx.create_table();
+                for i in 1..=1000 {
+                    table.raw_set(cx, i, i)?;
+                }
+                black_box(table);
+                Ok(())
+            })
+            .expect("raw_set failed");
         });
     });
 
     // String key insert via raw_set.
     group.bench_function("raw_set_str_1k", |b| {
         let mut lua = Lua::new_empty();
-        let keys: Vec<Val> = (0..1000)
-            .map(|i| {
-                let s = format!("key_{i}");
-                lua.create_string(s.as_bytes())
-            })
-            .collect();
+        let names: Vec<String> = (0..1000).map(|i| format!("key_{i}")).collect();
+        let keys = pin_strings(&mut lua, &names);
         b.iter(|| {
-            let table = lua.create_table();
-            for (i, key) in keys.iter().enumerate() {
-                lua.table_raw_set(&table, *key, Val::Num(i as f64))
-                    .expect("raw_set failed");
-            }
-            black_box(table);
+            lua.scope(|cx| {
+                let table = cx.create_table();
+                for (i, key) in keys.iter().enumerate() {
+                    table.raw_set(cx, key, i)?;
+                }
+                black_box(table);
+                Ok(())
+            })
+            .expect("raw_set failed");
         });
     });
 
@@ -522,27 +544,32 @@ fn bench_string_library(c: &mut Criterion) {
     group.bench_function("intern_unique_10k", |b| {
         let mut lua = Lua::new_empty();
         b.iter(|| {
-            for i in 0..10_000 {
-                let s = format!("unique_string_{i:05}");
-                black_box(lua.create_string(s.as_bytes()));
-            }
+            lua.scope(|cx| {
+                for i in 0..10_000 {
+                    let s = format!("unique_string_{i:05}");
+                    black_box(cx.create_string(s));
+                }
+                Ok(())
+            })
+            .expect("scope failed");
         });
     });
 
     // String interning under load: 10k duplicates (all dedup hits).
     group.bench_function("intern_dedup_10k", |b| {
         let mut lua = Lua::new_empty();
-        for i in 0..100 {
-            let s = format!("dedup_{i:03}");
-            lua.create_string(s.as_bytes());
-        }
         let keys: Vec<String> = (0..100).map(|i| format!("dedup_{i:03}")).collect();
+        let _interned = pin_strings(&mut lua, &keys);
         b.iter(|| {
-            for _ in 0..100 {
-                for key in &keys {
-                    black_box(lua.create_string(key.as_bytes()));
+            lua.scope(|cx| {
+                for _ in 0..100 {
+                    for key in &keys {
+                        black_box(cx.create_string(key));
+                    }
                 }
-            }
+                Ok(())
+            })
+            .expect("scope failed");
         });
     });
 

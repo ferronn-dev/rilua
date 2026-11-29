@@ -156,8 +156,8 @@ PUC-Rio.
 
 ### Embedding in Rust
 
-rilua provides a Rust-idiomatic API with `IntoLua`/`FromLua` conversion
-traits (inspired by [mlua](https://github.com/mlua-rs/mlua)):
+rilua's embedding API uses scoped, rooted handles: every value Rust holds
+is typed, kept alive by the GC, and cannot outlive its scope.
 
 ```rust
 use rilua::{Lua, StdLib};
@@ -168,10 +168,12 @@ let mut lua = Lua::new_with(StdLib::ALL)?;
 // Execute Lua code
 lua.exec("x = 1 + 2")?;
 
-// Read and write globals with automatic type conversion
-let x: f64 = lua.global("x")?;
+// Read and write globals inside a scope
+let x: f64 = lua.scope(|cx| {
+    cx.globals().set(cx, "greeting", "hello")?;
+    cx.globals().get(cx, "x")
+})?;
 assert_eq!(x, 3.0);
-lua.set_global("greeting", "hello")?;
 
 // Selective library loading for sandboxing
 let mut sandbox = Lua::new_with(StdLib::BASE | StdLib::STRING | StdLib::TABLE)?;
@@ -286,7 +288,7 @@ Pipeline: **Source -> Lexer -> Parser -> AST -> Compiler -> Proto -> VM**
 | Compiler | AST walker emitting register-based bytecode into Proto |
 | VM | Register-based dispatch, PUC-Rio's 38 opcodes, CallInfo chain |
 | GC | Arena-based incremental mark-sweep, write barriers, finalizers |
-| API | Trait-based Rust-idiomatic embedding (`IntoLua`/`FromLua`) |
+| API | Scoped, rooted handles (`rilua::scope`) |
 
 See `docs/src/architecture.md` for design documentation.
 

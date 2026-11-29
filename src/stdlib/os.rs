@@ -2,11 +2,11 @@
 //!
 //! Reference: `loslib.c` in PUC-Rio Lua 5.1.1.
 
+// Native functions share one signature, fallible or not.
+#![allow(clippy::unnecessary_wraps)]
+
 use crate::error::{LuaError, LuaResult, RuntimeError};
-use crate::vm::gc::arena::GcRef;
-use crate::vm::state::LuaState;
-use crate::vm::table::Table;
-use crate::vm::value::Val;
+use crate::scope::{Rets, Scope, Table, Value, lua_integer};
 
 use crate::platform::{
     self, CLOCKS_PER_SEC, TimeT, Tm, c_gmtime, c_localtime, c_tmpname, clock, current_time, mktime,
@@ -14,23 +14,10 @@ use crate::platform::{
 };
 
 // ---------------------------------------------------------------------------
-// Argument helpers (same pattern as other stdlib modules)
+// Helpers
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn nargs(state: &LuaState) -> usize {
-    state.top.saturating_sub(state.base)
-}
-
-#[inline]
-fn arg(state: &LuaState, n: usize) -> Val {
-    let idx = state.base + n;
-    if idx < state.top {
-        state.stack_get(idx)
-    } else {
-        Val::Nil
-    }
-}
+type Ret<'s> = LuaResult<Rets<'s>>;
 
 fn runtime_error(msg: String) -> LuaError {
     LuaError::Runtime(RuntimeError {
@@ -40,482 +27,353 @@ fn runtime_error(msg: String) -> LuaError {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Return helpers
-// ---------------------------------------------------------------------------
-
-/// Pushes `true` and returns 1 (success pattern for remove/rename).
-#[inline]
-#[allow(clippy::unnecessary_wraps)]
-fn push_true(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(true));
-    Ok(1)
+/// The C-string view of a Lua string: everything before the first NUL.
+/// `loslib.c` passes arguments to C functions that stop there.
+pub(crate) fn c_str(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(bytes, |end| &bytes[..end])
 }
 
-/// Pushes nil, error message, errno -- the PUC-Rio `os_pushresult` failure
-/// pattern used by `os.remove` and `os.rename`.
-fn push_error(state: &mut LuaState, filename: &str, err: &std::io::Error) -> u32 {
-    let msg = format!("{filename}: {err}");
-    let msg_val = Val::Str(state.gc.intern_string(msg.as_bytes()));
-    // Map std::io::Error to a numeric code. raw_os_error() gives the errno
-    // on Unix; fall back to 0 for synthetic errors.
-    #[allow(clippy::cast_precision_loss)]
-    let code = f64::from(err.raw_os_error().unwrap_or(0));
-    state.push(Val::Nil);
-    state.push(msg_val);
-    state.push(Val::Num(code));
-    3
+/// The text `strerror` gives for an OS error. Rust's `Display` appends
+/// `" (os error N)"`, which C does not.
+pub(crate) fn strerror(err: &std::io::Error) -> String {
+    let text = err.to_string();
+    match err.raw_os_error() {
+        Some(code) => text
+            .strip_suffix(&format!(" (os error {code})"))
+            .map_or_else(|| text.clone(), str::to_string),
+        None => text,
+    }
+}
+
+/// `os_pushresult`: `true`, or `nil, "<name>: <strerror>", errno`.
+fn push_result<'s>(cx: &mut Scope<'s>, result: std::io::Result<()>, filename: &[u8]) -> Ret<'s> {
+    match result {
+        Ok(()) => Ok(cx.ret(true)),
+        Err(e) => {
+            let mut msg = filename.to_vec();
+            msg.extend_from_slice(b": ");
+            msg.extend_from_slice(strerror(&e).as_bytes());
+            let code = e.raw_os_error().unwrap_or(0);
+            Ok(cx.ret((Option::<f64>::None, msg, code)))
+        }
+    }
+}
+
+/// Converts Lua string bytes to a path, as the C library would see them.
+#[cfg(unix)]
+fn os_path(bytes: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes).into()
+}
+
+#[cfg(not(unix))]
+fn os_path(bytes: &[u8]) -> std::path::PathBuf {
+    String::from_utf8_lossy(bytes).into_owned().into()
 }
 
 // ---------------------------------------------------------------------------
 // os.clock()
 // ---------------------------------------------------------------------------
 
-/// `os.clock()` -- Returns CPU time used by the program in seconds.
-///
-/// Matches PUC-Rio: `(lua_Number)clock() / CLOCKS_PER_SEC`.
+/// `os.clock()` -- CPU time used by the program in seconds:
+/// `(lua_Number)clock() / CLOCKS_PER_SEC`.
 #[allow(unsafe_code)]
-pub fn os_clock(state: &mut LuaState) -> LuaResult<u32> {
+pub(crate) fn os_clock<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
     let ticks = unsafe { clock() };
     #[allow(clippy::cast_precision_loss, clippy::cast_lossless)]
     let secs = ticks as f64 / CLOCKS_PER_SEC;
-    state.push(Val::Num(secs));
-    Ok(1)
+    Ok(cx.ret(secs))
 }
 
 // ---------------------------------------------------------------------------
-// Date table field extraction helpers
+// Date table fields (`getfield` / `getboolfield` in `loslib.c`)
 // ---------------------------------------------------------------------------
 
-/// Reads a numeric field from a date table. Returns `default` if the field
-/// is nil/absent, or errors if the field is missing and no default is given.
-/// Matches PUC-Rio's `getfield` in `loslib.c`.
+/// Reads an integer field: numbers and numeric strings count
+/// (`lua_isnumber`), converted as `(int)lua_tointeger`. Other values use
+/// `default`, or are an error when there is none.
 fn get_date_field(
-    state: &mut LuaState,
-    table_ref: GcRef<Table>,
+    cx: &mut Scope<'_>,
+    table: Table<'_>,
     key: &str,
     default: Option<i32>,
 ) -> LuaResult<i32> {
-    let key_val = Val::Str(state.gc.intern_string(key.as_bytes()));
-    let table = state
-        .gc
-        .tables
-        .get(table_ref)
-        .ok_or_else(|| runtime_error("table not found".into()))?;
-    let val = table.get(key_val, &state.gc.string_arena);
-    match val {
-        Val::Num(n) =>
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            Ok(n as i32)
+    let v: Value<'_> = table.get(cx, key)?;
+    match v.to::<f64>(cx) {
+        Ok(n) => Ok(lua_integer(n) as i32),
+        Err(_) => {
+            default.ok_or_else(|| runtime_error(format!("field '{key}' missing in date table")))
         }
-        _ => match default {
-            Some(d) => Ok(d),
-            None => Err(runtime_error(format!(
-                "field '{key}' missing in date table"
-            ))),
-        },
     }
 }
 
-/// Reads a boolean field from a date table. Returns -1 for nil (auto-detect),
-/// 0 for false, 1 for true. Matches PUC-Rio's `getboolfield` in `loslib.c`.
-fn get_date_bool_field(state: &mut LuaState, table_ref: GcRef<Table>, key: &str) -> LuaResult<i32> {
-    let key_val = Val::Str(state.gc.intern_string(key.as_bytes()));
-    let table = state
-        .gc
-        .tables
-        .get(table_ref)
-        .ok_or_else(|| runtime_error("table not found".into()))?;
-    let val = table.get(key_val, &state.gc.string_arena);
-    match val {
-        Val::Bool(b) => Ok(i32::from(b)),
-        _ => Ok(-1),
-    }
+/// Reads `isdst`: -1 when nil (let `mktime` decide), else its truthiness.
+fn get_date_bool_field(cx: &mut Scope<'_>, table: Table<'_>, key: &str) -> LuaResult<i32> {
+    let v: Value<'_> = table.get(cx, key)?;
+    Ok(if v.is_nil() {
+        -1
+    } else {
+        i32::from(v.is_truthy())
+    })
 }
 
 // ---------------------------------------------------------------------------
 // os.time([table])
 // ---------------------------------------------------------------------------
 
-/// `os.time([table])` -- Returns current time or converts a date table.
-///
-/// No args: returns current UNIX timestamp.
-/// Table arg: reads year/month/day (required), hour/min/sec (optional,
-/// defaults 12/0/0), isdst (optional). Returns timestamp or nil if
-/// mktime fails.
+/// `os.time([table])` -- current time, or the time a date table denotes
+/// (`nil` if `mktime` fails).
 #[allow(unsafe_code, clippy::field_reassign_with_default)]
-pub fn os_time(state: &mut LuaState) -> LuaResult<u32> {
-    if nargs(state) == 0 || matches!(arg(state, 0), Val::Nil) {
-        // No args: current time via Rust std (no FFI needed).
-        let t = current_time();
-        #[allow(clippy::cast_precision_loss)]
-        let v = t as f64;
-        state.push(Val::Num(v));
-        return Ok(1);
-    }
-
-    // Table argument: extract fields.
-    let Val::Table(table_ref) = arg(state, 0) else {
-        return Err(state.type_error(1, "table"));
-    };
-
-    let sec = get_date_field(state, table_ref, "sec", Some(0))?;
-    let min = get_date_field(state, table_ref, "min", Some(0))?;
-    let hour = get_date_field(state, table_ref, "hour", Some(12))?;
-    let day = get_date_field(state, table_ref, "day", None)?;
-    let month = get_date_field(state, table_ref, "month", None)?;
-    let year = get_date_field(state, table_ref, "year", None)?;
-    let isdst = get_date_bool_field(state, table_ref, "isdst")?;
-
-    let mut tm = Tm::default();
-    tm.tm_sec = sec;
-    tm.tm_min = min;
-    tm.tm_hour = hour;
-    tm.tm_mday = day;
-    tm.tm_mon = month - 1; // Lua 1-12 -> C 0-11
-    tm.tm_year = year - 1900; // Lua full year -> C offset from 1900
-    tm.tm_isdst = isdst;
-
-    let t = unsafe { mktime(&raw mut tm) };
-    if t == -1 {
-        state.push(Val::Nil);
+pub(crate) fn os_time<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let t = if cx.arg::<Option<Value<'_>>>(1)?.is_none() {
+        current_time()
     } else {
-        #[allow(clippy::cast_precision_loss)]
-        let v = t as f64;
-        state.push(Val::Num(v));
-    }
-    Ok(1)
+        let table: Table<'_> = cx.arg(1)?;
+        let mut tm = Tm::default();
+        tm.tm_sec = get_date_field(cx, table, "sec", Some(0))?;
+        tm.tm_min = get_date_field(cx, table, "min", Some(0))?;
+        tm.tm_hour = get_date_field(cx, table, "hour", Some(12))?;
+        tm.tm_mday = get_date_field(cx, table, "day", None)?;
+        tm.tm_mon = get_date_field(cx, table, "month", None)? - 1;
+        tm.tm_year = get_date_field(cx, table, "year", None)? - 1900;
+        tm.tm_isdst = get_date_bool_field(cx, table, "isdst")?;
+        unsafe { mktime(&raw mut tm) }
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let v = (t != -1).then_some(t as f64);
+    Ok(cx.ret(v))
 }
 
 // ---------------------------------------------------------------------------
 // os.date([format [, time]])
 // ---------------------------------------------------------------------------
 
-/// `os.date([format [, time]])` -- Formats a date/time value.
-///
-/// Default format: "%c". Prefix "!" forces UTC. Format "*t" returns a
-/// table with fields: sec, min, hour, day, month, year, wday, yday, isdst.
-/// Otherwise uses strftime with a 256-byte buffer.
-#[allow(unsafe_code)]
-pub fn os_date(state: &mut LuaState) -> LuaResult<u32> {
-    // Get format string (default "%c").
-    let format_bytes = if nargs(state) > 0 && !matches!(arg(state, 0), Val::Nil) {
-        state.check_string(1)?
-    } else {
-        b"%c".to_vec()
-    };
-    let format_str = &format_bytes;
-
-    // Get time argument (default: current time).
-    let t: TimeT = if nargs(state) > 1 && !matches!(arg(state, 1), Val::Nil) {
-        #[allow(clippy::cast_possible_truncation)]
-        let v = state.check_number(2)? as TimeT;
-        v
-    } else {
-        current_time()
+/// `os.date([format [, time]])` -- formats a time (default `"%c"`, now).
+/// A leading `!` means UTC; `"*t"` returns a table; otherwise `strftime`
+/// into a 256-byte buffer.
+#[allow(unsafe_code, trivial_numeric_casts)]
+pub(crate) fn os_date<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let format: Option<Vec<u8>> = cx.arg(1)?;
+    let format = format.unwrap_or_else(|| b"%c".to_vec());
+    #[allow(clippy::cast_possible_truncation)]
+    let t: TimeT = match cx.arg::<Option<f64>>(2)? {
+        Some(n) => lua_integer(n) as TimeT,
+        None => current_time(),
     };
 
-    // Check for "!" prefix (UTC).
-    let (use_utc, fmt) = if format_str.first() == Some(&b'!') {
-        (true, &format_str[1..])
-    } else {
-        (false, format_str.as_slice())
+    let format = c_str(&format);
+    let (use_utc, fmt) = match format.split_first() {
+        Some((b'!', rest)) => (true, rest),
+        _ => (false, format),
     };
 
-    // Convert time_t to struct tm.
     let mut tm = Tm::default();
     let ok = if use_utc {
         c_gmtime(&raw const t, &raw mut tm)
     } else {
         c_localtime(&raw const t, &raw mut tm)
     };
-
     if !ok {
-        // Invalid date -> return nil.
-        state.push(Val::Nil);
-        return Ok(1);
+        // Invalid date.
+        return Ok(cx.ret(Option::<f64>::None));
     }
 
-    // Check for "*t" table format.
     if fmt == b"*t" {
-        return os_date_table(state, &tm);
+        let table = cx.create_table_with(0, 9);
+        for (key, value) in [
+            ("sec", tm.tm_sec),
+            ("min", tm.tm_min),
+            ("hour", tm.tm_hour),
+            ("day", tm.tm_mday),
+            ("month", tm.tm_mon + 1),
+            ("year", tm.tm_year + 1900),
+            ("wday", tm.tm_wday + 1),
+            ("yday", tm.tm_yday + 1),
+        ] {
+            table.raw_set(cx, key, value)?;
+        }
+        // `setboolfield`: an undefined (negative) isdst is left unset.
+        if tm.tm_isdst >= 0 {
+            table.raw_set(cx, "isdst", tm.tm_isdst != 0)?;
+        }
+        return Ok(cx.ret(table));
     }
 
-    // strftime formatting with 256-byte buffer (matches PUC-Rio).
     let mut buf = [0u8; 256];
-    // strftime needs a NUL-terminated format string.
     let mut fmt_c = Vec::with_capacity(fmt.len() + 1);
     fmt_c.extend_from_slice(fmt);
     fmt_c.push(0);
-
     let n = unsafe { strftime(buf.as_mut_ptr(), buf.len(), fmt_c.as_ptr(), &raw const tm) };
-
-    if n == 0 && !fmt.is_empty() {
+    if n == 0 {
         return Err(runtime_error("'date' format too long".into()));
     }
-
-    let result_str = &buf[..n];
-    let val = Val::Str(state.gc.intern_string(result_str));
-    state.push(val);
-    Ok(1)
-}
-
-/// Creates and returns a date table with 9 fields from a `struct tm`.
-fn os_date_table(state: &mut LuaState, tm: &Tm) -> LuaResult<u32> {
-    let table = state.gc.alloc_table(Table::new());
-
-    // Helper to set an integer field.
-    let mut set_int = |key: &str, val: i32| -> LuaResult<()> {
-        let k = Val::Str(state.gc.intern_string(key.as_bytes()));
-        #[allow(clippy::cast_precision_loss)]
-        let v = Val::Num(f64::from(val));
-        let t = state
-            .gc
-            .tables
-            .get_mut(table)
-            .ok_or_else(|| runtime_error("date table not found".into()))?;
-        t.raw_set(k, v, &state.gc.string_arena)?;
-        Ok(())
-    };
-
-    set_int("sec", tm.tm_sec)?;
-    set_int("min", tm.tm_min)?;
-    set_int("hour", tm.tm_hour)?;
-    set_int("day", tm.tm_mday)?;
-    set_int("month", tm.tm_mon + 1)?; // C 0-11 -> Lua 1-12
-    set_int("year", tm.tm_year + 1900)?; // C offset -> Lua full year
-    set_int("wday", tm.tm_wday + 1)?; // C 0-6 (Sun=0) -> Lua 1-7 (Sun=1)
-    set_int("yday", tm.tm_yday + 1)?; // C 0-365 -> Lua 1-366
-
-    // isdst: only set if non-negative (undefined = -1 means skip).
-    if tm.tm_isdst >= 0 {
-        let k = Val::Str(state.gc.intern_string(b"isdst"));
-        let v = Val::Bool(tm.tm_isdst != 0);
-        let t = state
-            .gc
-            .tables
-            .get_mut(table)
-            .ok_or_else(|| runtime_error("date table not found".into()))?;
-        t.raw_set(k, v, &state.gc.string_arena)?;
-    }
-
-    state.push(Val::Table(table));
-    Ok(1)
+    Ok(cx.ret(&buf[..n]))
 }
 
 // ---------------------------------------------------------------------------
 // os.difftime(t1 [, t2])
 // ---------------------------------------------------------------------------
 
-/// `os.difftime(t1, t2)` -- Returns t1 - t2 in seconds.
+/// `os.difftime(t1 [, t2])` -- `t1 - t2` in seconds, through `time_t`.
 ///
-/// PUC-Rio uses C's `difftime()`, which for all practical purposes is
-/// just a subtraction on POSIX (time_t is arithmetic).
-pub fn os_difftime(state: &mut LuaState) -> LuaResult<u32> {
-    let t1 = state.check_number(1)?;
-    let t2 = if nargs(state) > 1 && !matches!(arg(state, 1), Val::Nil) {
-        state.check_number(2)?
-    } else {
-        0.0
-    };
-    state.push(Val::Num(t1 - t2));
-    Ok(1)
+/// Both checks are arguments of one C call, which gcc evaluates right to
+/// left, so argument 2 is checked first.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    trivial_numeric_casts
+)]
+pub(crate) fn os_difftime<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let t2: Option<f64> = cx.arg(2)?;
+    let t1: f64 = cx.arg(1)?;
+    let t2 = t2.unwrap_or(0.0);
+    Ok(cx.ret(lua_integer(t1) as TimeT as f64 - lua_integer(t2) as TimeT as f64))
 }
 
 // ---------------------------------------------------------------------------
 // os.execute([command])
 // ---------------------------------------------------------------------------
 
-/// `os.execute([command])` -- Executes a shell command.
-///
-/// No args: returns non-zero if shell is available.
-/// With command: returns the exit status from `system()`.
-pub fn os_execute(state: &mut LuaState) -> LuaResult<u32> {
-    if nargs(state) == 0 || matches!(arg(state, 0), Val::Nil) {
-        // No command: test if shell is available. On POSIX, always yes.
-        state.push(Val::Num(1.0));
-        return Ok(1);
-    }
-
-    let cmd = state.check_string(1)?;
-    let cmd_str = String::from_utf8_lossy(&cmd);
+/// `os.execute([command])` -- the status `system()` returns: nonzero if
+/// a shell exists when called without a command, else the raw wait status.
+pub(crate) fn os_execute<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let Some(cmd) = cx.arg::<Option<Vec<u8>>>(1)? else {
+        return Ok(cx.ret(1));
+    };
+    let cmd = String::from_utf8_lossy(c_str(&cmd)).into_owned();
 
     #[cfg(not(target_os = "windows"))]
     let status = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(cmd_str.as_ref())
+        .arg(&cmd)
         .status();
-
     #[cfg(target_os = "windows")]
     let status = std::process::Command::new("cmd")
         .arg("/C")
-        .arg(cmd_str.as_ref())
+        .arg(&cmd)
         .status();
 
-    match status {
+    let code = match status {
+        #[cfg(unix)]
         Ok(exit) => {
-            // PUC-Rio returns the raw status from system().
-            // On POSIX, system() returns the wait status.
-            // exit.code() gives the exit code, or None if killed by signal.
-            #[allow(clippy::cast_precision_loss)]
-            let code = f64::from(exit.code().unwrap_or(-1));
-            state.push(Val::Num(code));
+            use std::os::unix::process::ExitStatusExt;
+            exit.into_raw()
         }
-        Err(_) => {
-            state.push(Val::Num(-1.0));
-        }
-    }
-    Ok(1)
+        #[cfg(not(unix))]
+        Ok(exit) => exit.code().unwrap_or(-1),
+        Err(_) => -1,
+    };
+    Ok(cx.ret(code))
 }
 
 // ---------------------------------------------------------------------------
 // os.exit([code])
 // ---------------------------------------------------------------------------
 
-/// `os.exit([code])` -- Terminates the program.
-///
-/// Default exit code is `EXIT_SUCCESS` (0).
-pub fn os_exit(state: &mut LuaState) -> LuaResult<u32> {
-    #[allow(clippy::cast_possible_truncation)]
-    let code = if nargs(state) > 0 && !matches!(arg(state, 0), Val::Nil) {
-        state.check_number(1)? as i32
-    } else {
-        0
-    };
-    std::process::exit(code);
+/// `os.exit([code])` -- terminates the program (default `EXIT_SUCCESS`).
+pub(crate) fn os_exit<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let code: Option<i32> = cx.arg(1)?;
+    std::process::exit(code.unwrap_or(0));
 }
 
 // ---------------------------------------------------------------------------
 // os.getenv(varname)
 // ---------------------------------------------------------------------------
 
-/// `os.getenv(varname)` -- Returns the value of an environment variable.
-///
-/// Returns nil if the variable is not defined.
-pub fn os_getenv(state: &mut LuaState) -> LuaResult<u32> {
-    let name = state.check_string(1)?;
-    let name_str = String::from_utf8_lossy(&name);
-
-    match std::env::var(name_str.as_ref()) {
-        Ok(val) => {
-            let s = state.gc.intern_string(val.as_bytes());
-            state.push(Val::Str(s));
-        }
-        Err(_) => {
-            state.push(Val::Nil);
-        }
-    }
-    Ok(1)
+/// `os.getenv(varname)` -- the variable's value, or nil if undefined.
+pub(crate) fn os_getenv<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let name: Vec<u8> = cx.arg(1)?;
+    let value = std::env::var_os(os_path(c_str(&name)));
+    #[cfg(unix)]
+    let value = value.map(|v| {
+        use std::os::unix::ffi::OsStringExt;
+        v.into_vec()
+    });
+    #[cfg(not(unix))]
+    let value = value.map(|v| v.to_string_lossy().into_owned().into_bytes());
+    Ok(cx.ret(value))
 }
 
 // ---------------------------------------------------------------------------
-// os.remove(filename)
+// os.remove(filename) / os.rename(oldname, newname)
 // ---------------------------------------------------------------------------
 
-/// `os.remove(filename)` -- Deletes a file or empty directory.
-///
-/// Returns `true` on success, or `nil, message, errno` on failure.
-pub fn os_remove(state: &mut LuaState) -> LuaResult<u32> {
-    let name = state.check_string(1)?;
-    let name_str = String::from_utf8_lossy(&name).into_owned();
-
-    match std::fs::remove_file(&name_str) {
-        Ok(()) => push_true(state),
-        Err(e) => Ok(push_error(state, &name_str, &e)),
-    }
+/// `os.remove(filename)` -- C `remove`: deletes a file or an empty
+/// directory.
+pub(crate) fn os_remove<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let name: Vec<u8> = cx.arg(1)?;
+    let name = c_str(&name);
+    let path = os_path(name);
+    let result = std::fs::remove_file(&path).or_else(|e| {
+        if path.is_dir() {
+            std::fs::remove_dir(&path)
+        } else {
+            Err(e)
+        }
+    });
+    push_result(cx, result, name)
 }
 
-// ---------------------------------------------------------------------------
-// os.rename(oldname, newname)
-// ---------------------------------------------------------------------------
-
-/// `os.rename(oldname, newname)` -- Renames a file.
-///
-/// Returns `true` on success, or `nil, message, errno` on failure.
-/// Error message uses the source filename (matches PUC-Rio).
-pub fn os_rename(state: &mut LuaState) -> LuaResult<u32> {
-    let oldname = state.check_string(1)?;
-    let newname = state.check_string(2)?;
-    let old_str = String::from_utf8_lossy(&oldname).into_owned();
-    let new_str = String::from_utf8_lossy(&newname).into_owned();
-
-    match std::fs::rename(&old_str, &new_str) {
-        Ok(()) => push_true(state),
-        Err(e) => Ok(push_error(state, &old_str, &e)),
-    }
+/// `os.rename(oldname, newname)` -- the error message names `oldname`.
+pub(crate) fn os_rename<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let (from, to): (Vec<u8>, Vec<u8>) = cx.args()?;
+    let from = c_str(&from);
+    let result = std::fs::rename(os_path(from), os_path(c_str(&to)));
+    push_result(cx, result, from)
 }
 
 // ---------------------------------------------------------------------------
 // os.tmpname()
 // ---------------------------------------------------------------------------
 
-/// `os.tmpname()` -- Returns a unique temporary filename.
-///
-/// Uses POSIX `mkstemp` (or Windows `tmpnam`) to create a temporary filename.
-pub fn os_tmpname(state: &mut LuaState) -> LuaResult<u32> {
+/// `os.tmpname()` -- a unique temporary filename.
+pub(crate) fn os_tmpname<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
     let name =
         c_tmpname().ok_or_else(|| runtime_error("unable to generate a unique filename".into()))?;
-    let s = state.gc.intern_string(&name);
-    state.push(Val::Str(s));
-    Ok(1)
+    Ok(cx.ret(name))
 }
 
 // ---------------------------------------------------------------------------
 // os.setlocale([locale [, category]])
 // ---------------------------------------------------------------------------
 
-/// `os.setlocale([locale [, category]])` -- Sets the program locale.
-///
-/// Returns the current locale name after the change, or nil if invalid.
-/// Category is one of: "all", "collate", "ctype", "monetary", "numeric",
-/// "time". Default category is "all".
+/// `os.setlocale([locale [, category]])` -- sets or queries the locale;
+/// returns the locale name, or nil if the request fails.
 #[allow(unsafe_code)]
-pub fn os_setlocale(state: &mut LuaState) -> LuaResult<u32> {
-    // Locale argument: nil means query only (NULL in C).
-    let locale_arg = state.opt_string(1)?;
-
-    // Category argument: default "all".
-    let cat_name = if nargs(state) > 1 && !matches!(arg(state, 1), Val::Nil) {
-        state.check_string(2)?
-    } else {
-        b"all".to_vec()
-    };
-
-    let cat = match cat_name.as_slice() {
+pub(crate) fn os_setlocale<'s>(cx: &mut Scope<'s>) -> Ret<'s> {
+    let locale: Option<Vec<u8>> = cx.arg(1)?;
+    let category: Option<Vec<u8>> = cx.arg(2)?;
+    let category = category.unwrap_or_else(|| b"all".to_vec());
+    let cat = match c_str(&category) {
         b"all" => platform::locale::LC_ALL,
         b"collate" => platform::locale::LC_COLLATE,
         b"ctype" => platform::locale::LC_CTYPE,
         b"monetary" => platform::locale::LC_MONETARY,
         b"numeric" => platform::locale::LC_NUMERIC,
         b"time" => platform::locale::LC_TIME,
-        _ => {
-            return Err(state.arg_error(2, "invalid option"));
+        other => {
+            // `luaL_checkoption`.
+            let msg = format!("invalid option '{}'", String::from_utf8_lossy(other));
+            return Err(cx.state().arg_error(2, &msg));
         }
     };
 
-    // Build NUL-terminated locale string, or use null pointer for query.
-    // The buffer must outlive the setlocale call, so declare it here.
-    let locale_buf: Option<Vec<u8>> = locale_arg.map(|mut s| {
+    // NUL-terminated locale, or a null pointer to query.
+    let locale_buf: Option<Vec<u8>> = locale.map(|s| {
+        let mut s = c_str(&s).to_vec();
         s.push(0);
         s
     });
-    let locale_ptr = match &locale_buf {
-        Some(buf) => buf.as_ptr(),
-        None => std::ptr::null(),
-    };
-
+    let locale_ptr = locale_buf.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
     let result = unsafe { setlocale(cat, locale_ptr) };
-
-    if result.is_null() {
-        state.push(Val::Nil);
-    } else {
-        // Convert C string to Lua string.
+    let name = (!result.is_null()).then(|| {
         let cstr = unsafe { std::ffi::CStr::from_ptr(result.cast()) };
-        let s = state.gc.intern_string(cstr.to_bytes());
-        state.push(Val::Str(s));
-    }
-    Ok(1)
+        cstr.to_bytes().to_vec()
+    });
+    Ok(cx.ret(name))
 }
 
 // ---------------------------------------------------------------------------

@@ -146,33 +146,88 @@ pub fn open_libs_selective(state: &mut LuaState, libs: StdLib) -> LuaResult<()> 
 ///
 /// Follows PUC-Rio's `luaopen_base` pattern from `lbaselib.c`.
 fn open_base_lib(state: &mut LuaState) -> LuaResult<()> {
-    register_global_fn(state, "print", base::lua_print)?;
-    register_global_fn(state, "type", base::lua_type)?;
-    register_global_fn(state, "tostring", base::lua_tostring)?;
-    register_global_fn(state, "tonumber", base::lua_tonumber)?;
-    register_global_fn(state, "assert", base::lua_assert)?;
-    register_global_fn(state, "error", base::lua_error)?;
-    register_global_fn(state, "pcall", base::lua_pcall)?;
-    register_global_fn(state, "xpcall", base::lua_xpcall)?;
-    register_global_fn(state, "setmetatable", base::lua_setmetatable)?;
-    register_global_fn(state, "getmetatable", base::lua_getmetatable)?;
-    register_global_fn(state, "rawget", base::lua_rawget)?;
-    register_global_fn(state, "rawset", base::lua_rawset)?;
-    register_global_fn(state, "rawequal", base::lua_rawequal)?;
-    register_global_fn(state, "select", base::lua_select)?;
-    register_global_fn(state, "unpack", base::lua_unpack)?;
-    register_global_fn(state, "next", base::lua_next)?;
-    register_global_fn(state, "pairs", base::lua_pairs)?;
-    register_global_fn(state, "ipairs", base::lua_ipairs)?;
-    register_global_fn(state, "loadstring", base::lua_loadstring)?;
-    register_global_fn(state, "loadfile", base::lua_loadfile)?;
+    // `base_funcs`, in `lbaselib.c` order.
+    register_global_fn(state, "assert", crate::native!(base::lua_assert).entry())?;
+    register_global_fn(
+        state,
+        "collectgarbage",
+        crate::native!(base::lua_collectgarbage).entry(),
+    )?;
     register_global_fn(state, "dofile", base::lua_dofile)?;
-    register_global_fn(state, "load", base::lua_load)?;
-    register_global_fn(state, "collectgarbage", base::lua_collectgarbage)?;
-    register_global_fn(state, "setfenv", base::lua_setfenv)?;
+    register_global_fn(state, "error", crate::native!(base::lua_error).entry())?;
+    register_global_fn(state, "gcinfo", crate::native!(base::lua_gcinfo).entry())?;
     register_global_fn(state, "getfenv", base::lua_getfenv)?;
-    register_global_fn(state, "newproxy", base::lua_newproxy)?;
-    register_global_fn(state, "gcinfo", base::lua_gcinfo)?;
+    register_global_fn(
+        state,
+        "getmetatable",
+        crate::native!(base::lua_getmetatable).entry(),
+    )?;
+    register_global_fn(state, "loadfile", base::lua_loadfile)?;
+    register_global_fn(state, "load", base::lua_load)?;
+    register_global_fn(state, "loadstring", base::lua_loadstring)?;
+    register_global_fn(state, "next", crate::native!(base::lua_next).entry())?;
+    register_global_fn(state, "pcall", base::lua_pcall)?;
+    register_global_fn(state, "print", crate::native!(base::lua_print).entry())?;
+    register_global_fn(
+        state,
+        "rawequal",
+        crate::native!(base::lua_rawequal).entry(),
+    )?;
+    register_global_fn(state, "rawget", crate::native!(base::lua_rawget).entry())?;
+    register_global_fn(state, "rawset", crate::native!(base::lua_rawset).entry())?;
+    register_global_fn(state, "select", base::lua_select)?;
+    register_global_fn(state, "setfenv", base::lua_setfenv)?;
+    register_global_fn(
+        state,
+        "setmetatable",
+        crate::native!(base::lua_setmetatable).entry(),
+    )?;
+    register_global_fn(
+        state,
+        "tonumber",
+        crate::native!(base::lua_tonumber).entry(),
+    )?;
+    register_global_fn(
+        state,
+        "tostring",
+        crate::native!(base::lua_tostring).entry(),
+    )?;
+    register_global_fn(state, "type", crate::native!(base::lua_type).entry())?;
+    register_global_fn(state, "unpack", crate::native!(base::lua_unpack).entry())?;
+    register_global_fn(state, "xpcall", base::lua_xpcall)?;
+
+    // `auxopen`: ipairs and pairs carry their iterator as upvalue 1. The
+    // `next` given to pairs is its own closure, distinct from the global.
+    let ipairs_aux = alloc_rust_fn(
+        state,
+        "ipairsaux",
+        crate::native!(base::ipairs_aux).entry(),
+        Vec::new(),
+    );
+    register_global_closure(state, "ipairs", base::lua_ipairs, vec![ipairs_aux])?;
+    let pairs_next = alloc_rust_fn(
+        state,
+        "next",
+        crate::native!(base::lua_next).entry(),
+        Vec::new(),
+    );
+    register_global_closure(state, "pairs", base::lua_pairs, vec![pairs_next])?;
+
+    // newproxy's upvalue: a table with weak keys and values that is its
+    // own metatable ({ __mode = "kv" }).
+    let weak = state.gc.alloc_table(Table::new());
+    let mode_key = state.gc.intern_string(b"__mode");
+    let kv = state.gc.intern_string(b"kv");
+    if let Some(t) = state.gc.tables.get_mut(weak) {
+        t.raw_set(Val::Str(mode_key), Val::Str(kv), &state.gc.string_arena)?;
+    }
+    state.gc.set_table_metatable(weak, Some(weak));
+    register_global_closure(
+        state,
+        "newproxy",
+        base::lua_newproxy,
+        vec![Val::Table(weak)],
+    )?;
 
     // Global values: _G (self-referential) and _VERSION.
     register_global_val(state, "_G", Val::Table(state.global))?;
@@ -187,15 +242,60 @@ fn open_base_lib(state: &mut LuaState) -> LuaResult<()> {
 /// Follows PUC-Rio's `luaopen_table` pattern from `ltablib.c`.
 fn open_table_lib(state: &mut LuaState) -> LuaResult<()> {
     let table_table = state.gc.alloc_table(Table::new());
-    register_table_fn(state, table_table, "concat", table::tab_concat)?;
-    register_table_fn(state, table_table, "foreach", table::tab_foreach)?;
-    register_table_fn(state, table_table, "foreachi", table::tab_foreachi)?;
-    register_table_fn(state, table_table, "getn", table::tab_getn)?;
-    register_table_fn(state, table_table, "insert", table::tab_insert)?;
-    register_table_fn(state, table_table, "maxn", table::tab_maxn)?;
-    register_table_fn(state, table_table, "remove", table::tab_remove)?;
-    register_table_fn(state, table_table, "setn", table::tab_setn)?;
-    register_table_fn(state, table_table, "sort", table::tab_sort)?;
+    register_table_fn(
+        state,
+        table_table,
+        "concat",
+        crate::native!(table::tab_concat).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "foreach",
+        crate::native!(table::tab_foreach).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "foreachi",
+        crate::native!(table::tab_foreachi).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "getn",
+        crate::native!(table::tab_getn).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "insert",
+        crate::native!(table::tab_insert).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "maxn",
+        crate::native!(table::tab_maxn).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "remove",
+        crate::native!(table::tab_remove).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "setn",
+        crate::native!(table::tab_setn).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "sort",
+        crate::native!(table::tab_sort).entry(),
+    )?;
     register_global_val(state, "table", Val::Table(table_table))?;
     Ok(())
 }
@@ -207,37 +307,182 @@ fn open_table_lib(state: &mut LuaState) -> LuaResult<()> {
 fn open_math_lib(state: &mut LuaState) -> LuaResult<()> {
     let math_table = state.gc.alloc_table(Table::new());
 
-    register_table_fn(state, math_table, "abs", math::math_abs)?;
-    register_table_fn(state, math_table, "acos", math::math_acos)?;
-    register_table_fn(state, math_table, "asin", math::math_asin)?;
-    register_table_fn(state, math_table, "atan", math::math_atan)?;
-    register_table_fn(state, math_table, "atan2", math::math_atan2)?;
-    register_table_fn(state, math_table, "ceil", math::math_ceil)?;
-    register_table_fn(state, math_table, "cos", math::math_cos)?;
-    register_table_fn(state, math_table, "cosh", math::math_cosh)?;
-    register_table_fn(state, math_table, "deg", math::math_deg)?;
-    register_table_fn(state, math_table, "exp", math::math_exp)?;
-    register_table_fn(state, math_table, "floor", math::math_floor)?;
-    register_table_fn(state, math_table, "fmod", math::math_fmod)?;
-    register_table_fn(state, math_table, "frexp", math::math_frexp)?;
-    register_table_fn(state, math_table, "ldexp", math::math_ldexp)?;
-    register_table_fn(state, math_table, "log", math::math_log)?;
-    register_table_fn(state, math_table, "log10", math::math_log10)?;
-    register_table_fn(state, math_table, "max", math::math_max)?;
-    register_table_fn(state, math_table, "min", math::math_min)?;
-    register_table_fn(state, math_table, "modf", math::math_modf)?;
-    register_table_fn(state, math_table, "pow", math::math_pow)?;
-    register_table_fn(state, math_table, "rad", math::math_rad)?;
-    register_table_fn(state, math_table, "random", math::math_random)?;
-    register_table_fn(state, math_table, "randomseed", math::math_randomseed)?;
-    register_table_fn(state, math_table, "sin", math::math_sin)?;
-    register_table_fn(state, math_table, "sinh", math::math_sinh)?;
-    register_table_fn(state, math_table, "sqrt", math::math_sqrt)?;
-    register_table_fn(state, math_table, "tan", math::math_tan)?;
-    register_table_fn(state, math_table, "tanh", math::math_tanh)?;
+    register_table_fn(
+        state,
+        math_table,
+        "abs",
+        crate::native!(math::math_abs).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "acos",
+        crate::native!(math::math_acos).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "asin",
+        crate::native!(math::math_asin).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "atan",
+        crate::native!(math::math_atan).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "atan2",
+        crate::native!(math::math_atan2).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "ceil",
+        crate::native!(math::math_ceil).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "cos",
+        crate::native!(math::math_cos).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "cosh",
+        crate::native!(math::math_cosh).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "deg",
+        crate::native!(math::math_deg).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "exp",
+        crate::native!(math::math_exp).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "floor",
+        crate::native!(math::math_floor).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "fmod",
+        crate::native!(math::math_fmod).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "frexp",
+        crate::native!(math::math_frexp).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "ldexp",
+        crate::native!(math::math_ldexp).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "log",
+        crate::native!(math::math_log).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "log10",
+        crate::native!(math::math_log10).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "max",
+        crate::native!(math::math_max).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "min",
+        crate::native!(math::math_min).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "modf",
+        crate::native!(math::math_modf).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "pow",
+        crate::native!(math::math_pow).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "rad",
+        crate::native!(math::math_rad).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "random",
+        crate::native!(math::math_random).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "randomseed",
+        crate::native!(math::math_randomseed).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "sin",
+        crate::native!(math::math_sin).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "sinh",
+        crate::native!(math::math_sinh).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "sqrt",
+        crate::native!(math::math_sqrt).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "tan",
+        crate::native!(math::math_tan).entry(),
+    )?;
+    register_table_fn(
+        state,
+        math_table,
+        "tanh",
+        crate::native!(math::math_tanh).entry(),
+    )?;
 
     // Deprecated alias: mod = fmod (LUA_COMPAT_MOD, enabled by default).
-    register_table_fn(state, math_table, "mod", math::math_fmod)?;
+    register_table_fn(
+        state,
+        math_table,
+        "mod",
+        crate::native!(math::math_fmod).entry(),
+    )?;
 
     // Constants: math.pi and math.huge.
     let pi_key = state.gc.intern_string(b"pi");
@@ -271,17 +516,57 @@ fn open_math_lib(state: &mut LuaState) -> LuaResult<()> {
 fn open_os_lib(state: &mut LuaState) -> LuaResult<()> {
     let os_table = state.gc.alloc_table(Table::new());
 
-    register_table_fn(state, os_table, "clock", os::os_clock)?;
-    register_table_fn(state, os_table, "date", os::os_date)?;
-    register_table_fn(state, os_table, "difftime", os::os_difftime)?;
-    register_table_fn(state, os_table, "execute", os::os_execute)?;
-    register_table_fn(state, os_table, "exit", os::os_exit)?;
-    register_table_fn(state, os_table, "getenv", os::os_getenv)?;
-    register_table_fn(state, os_table, "remove", os::os_remove)?;
-    register_table_fn(state, os_table, "rename", os::os_rename)?;
-    register_table_fn(state, os_table, "setlocale", os::os_setlocale)?;
-    register_table_fn(state, os_table, "time", os::os_time)?;
-    register_table_fn(state, os_table, "tmpname", os::os_tmpname)?;
+    register_table_fn(
+        state,
+        os_table,
+        "clock",
+        crate::native!(os::os_clock).entry(),
+    )?;
+    register_table_fn(state, os_table, "date", crate::native!(os::os_date).entry())?;
+    register_table_fn(
+        state,
+        os_table,
+        "difftime",
+        crate::native!(os::os_difftime).entry(),
+    )?;
+    register_table_fn(
+        state,
+        os_table,
+        "execute",
+        crate::native!(os::os_execute).entry(),
+    )?;
+    register_table_fn(state, os_table, "exit", crate::native!(os::os_exit).entry())?;
+    register_table_fn(
+        state,
+        os_table,
+        "getenv",
+        crate::native!(os::os_getenv).entry(),
+    )?;
+    register_table_fn(
+        state,
+        os_table,
+        "remove",
+        crate::native!(os::os_remove).entry(),
+    )?;
+    register_table_fn(
+        state,
+        os_table,
+        "rename",
+        crate::native!(os::os_rename).entry(),
+    )?;
+    register_table_fn(
+        state,
+        os_table,
+        "setlocale",
+        crate::native!(os::os_setlocale).entry(),
+    )?;
+    register_table_fn(state, os_table, "time", crate::native!(os::os_time).entry())?;
+    register_table_fn(
+        state,
+        os_table,
+        "tmpname",
+        crate::native!(os::os_tmpname).entry(),
+    )?;
 
     register_global_val(state, "os", Val::Table(os_table))?;
     Ok(())
@@ -295,20 +580,90 @@ fn open_os_lib(state: &mut LuaState) -> LuaResult<()> {
 fn open_string_lib(state: &mut LuaState) -> LuaResult<()> {
     // Create the string library table and populate it with functions.
     let string_table = state.gc.alloc_table(Table::new());
-    register_table_fn(state, string_table, "len", string::str_len)?;
-    register_table_fn(state, string_table, "byte", string::str_byte)?;
-    register_table_fn(state, string_table, "char", string::str_char)?;
-    register_table_fn(state, string_table, "sub", string::str_sub)?;
-    register_table_fn(state, string_table, "rep", string::str_rep)?;
-    register_table_fn(state, string_table, "reverse", string::str_reverse)?;
-    register_table_fn(state, string_table, "lower", string::str_lower)?;
-    register_table_fn(state, string_table, "upper", string::str_upper)?;
-    register_table_fn(state, string_table, "format", string::str_format)?;
-    register_table_fn(state, string_table, "find", string::str_find)?;
-    register_table_fn(state, string_table, "match", string::str_match)?;
-    register_table_fn(state, string_table, "gmatch", string::str_gmatch)?;
-    register_table_fn(state, string_table, "gsub", string::str_gsub)?;
-    register_table_fn(state, string_table, "dump", string::str_dump)?;
+    register_table_fn(
+        state,
+        string_table,
+        "len",
+        crate::native!(string::str_len).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "byte",
+        crate::native!(string::str_byte).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "char",
+        crate::native!(string::str_char).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "sub",
+        crate::native!(string::str_sub).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "rep",
+        crate::native!(string::str_rep).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "reverse",
+        crate::native!(string::str_reverse).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "lower",
+        crate::native!(string::str_lower).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "upper",
+        crate::native!(string::str_upper).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "format",
+        crate::native!(string::str_format).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "find",
+        crate::native!(string::str_find).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "match",
+        crate::native!(string::str_match).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "gmatch",
+        crate::native!(string::str_gmatch).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "gsub",
+        crate::native!(string::str_gsub).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "dump",
+        crate::native!(string::str_dump).entry(),
+    )?;
     // LUA_COMPAT_GFIND: string.gfind = string.gmatch (same closure object).
     // PUC-Rio copies the value via lua_getfield/lua_setfield so gfind == gmatch.
     let gmatch_key = state.gc.intern_string(b"gmatch");
@@ -441,6 +796,24 @@ fn open_debug_lib(state: &mut LuaState) -> LuaResult<()> {
 
     register_global_val(state, "debug", Val::Table(debug_table))?;
     Ok(())
+}
+
+/// Allocates a Rust closure with the given upvalues.
+fn alloc_rust_fn(state: &mut LuaState, name: &str, func: RustFn, upvalues: Vec<Val>) -> Val {
+    let mut rc = RustClosure::new(func, name);
+    rc.upvalues = upvalues;
+    Val::Function(state.gc.alloc_closure(Closure::Rust(rc)))
+}
+
+/// Sets a global to a Rust closure with upvalues (`lua_pushcclosure`).
+fn register_global_closure(
+    state: &mut LuaState,
+    name: &str,
+    func: RustFn,
+    upvalues: Vec<Val>,
+) -> LuaResult<()> {
+    let f = alloc_rust_fn(state, name, func, upvalues);
+    register_global_val(state, name, f)
 }
 
 /// Creates a `RustClosure`, interns the name string, and sets it

@@ -11,7 +11,11 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use rilua::LuaApiMut;
+/// Reads the string global `RESULT`.
+fn result(lua: &mut rilua::Lua) -> String {
+    lua.scope(|cx| cx.globals().get(cx, "RESULT"))
+        .expect("RESULT not set")
+}
 
 /// Builds the example native module and returns the path to the shared library.
 fn build_example_module() -> PathBuf {
@@ -69,7 +73,7 @@ fn loadlib_opens_valid_module() {
 
     lua.exec(&code).expect("loadlib test failed");
 
-    let result: String = lua.global("RESULT").expect("RESULT not set");
+    let result = result(&mut lua);
     assert_eq!(result, "Hello, Lua!");
 }
 
@@ -90,7 +94,7 @@ fn loadlib_greet_default() {
 
     lua.exec(&code).expect("greet default test failed");
 
-    let result: String = lua.global("RESULT").expect("RESULT not set");
+    let result = result(&mut lua);
     assert_eq!(result, "Hello, world!");
 }
 
@@ -112,7 +116,7 @@ fn loadlib_bad_symbol_returns_init_error() {
 
     lua.exec(&code).expect("bad symbol test failed");
 
-    let result: String = lua.global("RESULT").expect("RESULT not set");
+    let result = result(&mut lua);
     assert_eq!(result, "init");
 }
 
@@ -129,7 +133,7 @@ fn loadlib_nonexistent_file_returns_open_error() {
 
     lua.exec(code).expect("nonexistent file test failed");
 
-    let result: String = lua.global("RESULT").expect("RESULT not set");
+    let result = result(&mut lua);
     assert_eq!(result, "open");
 }
 
@@ -156,7 +160,7 @@ fn require_native_module_via_cpath() {
 
     lua.exec(&setup).expect("require native module failed");
 
-    let result: String = lua.global("RESULT").expect("RESULT not set");
+    let result = result(&mut lua);
     assert_eq!(result, "Hello, require!");
 }
 
@@ -176,7 +180,7 @@ fn gc_collects_loaded_library() {
     );
 
     lua.exec(&code).expect("gc test setup failed");
-    let result: String = lua.global("RESULT").expect("RESULT not set");
+    let result = result(&mut lua);
     assert_eq!(result, "Hello, gc!");
 
     // Run full GC -- this should finalize the _LOADLIB userdata.

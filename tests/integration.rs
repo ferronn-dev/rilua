@@ -4705,3 +4705,55 @@ fn not_and_false_expression() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "true");
 }
+
+// ---------------------------------------------------------------------------
+// Write barriers on environment and metatable changes
+// ---------------------------------------------------------------------------
+
+// `setfenv` during the propagate phase must apply a forward barrier,
+// otherwise a new environment reachable only through the function is
+// swept (PUC-Rio's `lua_setfenv` calls `luaC_objbarrier`).
+#[test]
+fn setfenv_keeps_env_during_incremental_cycle() {
+    let code_str = r#"
+local bad = 0
+for warm = 1, 60 do
+  local f = function() return x end
+  _G.F = f
+  collectgarbage(); collectgarbage("stop")
+  for i = 1, warm do collectgarbage("step", 0) end
+  setfenv(f, { x = 42 })
+  repeat until collectgarbage("step", 0)
+  local ok, v = pcall(f)
+  if not ok or v ~= 42 then bad = bad + 1 end
+end
+print(bad)
+"#;
+    let (stdout, stderr, code) = run_rilua(code_str);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout.trim(), "0");
+}
+
+// Same for `debug.setfenv` on a userdata and `debug.setmetatable` on a
+// table: the new table is reachable only through the mutated object.
+#[test]
+fn debug_setters_keep_tables_during_incremental_cycle() {
+    let code_str = r#"
+local bad = 0
+for warm = 1, 60 do
+  local u, t = newproxy(), {}
+  _G.U, _G.T = u, t
+  collectgarbage(); collectgarbage("stop")
+  for i = 1, warm do collectgarbage("step", 0) end
+  debug.setfenv(u, { tag = "env" })
+  debug.setmetatable(t, { tag = "mt" })
+  repeat until collectgarbage("step", 0)
+  if debug.getfenv(u).tag ~= "env" then bad = bad + 1 end
+  if (getmetatable(t) or {}).tag ~= "mt" then bad = bad + 1 end
+end
+print(bad)
+"#;
+    let (stdout, stderr, code) = run_rilua(code_str);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout.trim(), "0");
+}

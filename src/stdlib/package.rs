@@ -3,6 +3,7 @@
 //! Reference: `loadlib.c` in PUC-Rio Lua 5.1.1.
 
 use crate::error::{LuaError, LuaResult, RuntimeError};
+use crate::scope::{LuaStr, Rets, Scope, Table as TableRef};
 use crate::vm::closure::{Closure, RustClosure};
 use crate::vm::gc::arena::GcRef;
 use crate::vm::state::LuaState;
@@ -62,14 +63,6 @@ fn arg(state: &LuaState, n: usize) -> Val {
     }
 }
 
-fn bad_argument(name: &str, n: usize, msg: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: format!("bad argument #{n} to '{name}' ({msg})"),
-        level: 0,
-        traceback: vec![],
-    })
-}
-
 fn simple_error(msg: String) -> LuaError {
     LuaError::Runtime(RuntimeError {
         message: msg,
@@ -78,17 +71,28 @@ fn simple_error(msg: String) -> LuaError {
     })
 }
 
-/// Extract a Lua string argument, returning its bytes as a `String`.
-fn check_string(state: &LuaState, name: &str, n: usize) -> LuaResult<String> {
-    let val = arg(state, n);
-    match val {
+/// `luaL_checkstring` on argument `n` (0-based): strings, or numbers
+/// converted to strings.
+fn check_string(state: &LuaState, n: usize) -> LuaResult<String> {
+    match arg(state, n) {
         Val::Str(r) => Ok(state
             .gc
             .string_arena
             .get(r)
             .map(|s| String::from_utf8_lossy(s.data()).to_string())
             .unwrap_or_default()),
-        _ => Err(bad_argument(name, n + 1, "string expected")),
+        v @ Val::Num(_) => Ok(format!("{v}")),
+        _ => Err(state.type_error(n + 1, "string")),
+    }
+}
+
+/// The registry's `_LOADED` table, which `require` and `module` use
+/// (not `package.loaded`, which only starts out as the same table).
+fn loaded_table(state: &mut LuaState) -> LuaResult<GcRef<Table>> {
+    let registry = state.registry;
+    match get_field(state, registry, LOADED_KEY) {
+        Val::Table(t) => Ok(t),
+        _ => Err(simple_error("registry._LOADED is not a table".into())),
     }
 }
 
@@ -151,6 +155,7 @@ fn set_field(state: &mut LuaState, table_ref: GcRef<Table>, key: &str, val: Val)
         .get_mut(table_ref)
         .ok_or_else(|| simple_error("package: table not found".into()))?;
     table.raw_set(Val::Str(key_ref), val, &state.gc.string_arena)?;
+    state.gc.barrier_back(table_ref);
     Ok(())
 }
 
@@ -294,7 +299,7 @@ fn search_path(path: &str, name: &str) -> (Option<String>, String) {
 ///
 /// Matches PUC-Rio's `loader_preload` from `loadlib.c`.
 fn loader_preload(state: &mut LuaState) -> LuaResult<u32> {
-    let name = check_string(state, "loader_preload", 0)?;
+    let name = check_string(state, 0)?;
     let pkg = get_package_table(state)?;
 
     // Get package.preload table.
@@ -333,7 +338,7 @@ fn loader_preload(state: &mut LuaState) -> LuaResult<u32> {
 ///
 /// Matches PUC-Rio's `loader_Lua` from `loadlib.c`.
 fn loader_lua(state: &mut LuaState) -> LuaResult<u32> {
-    let name = check_string(state, "loader_lua", 0)?;
+    let name = check_string(state, 0)?;
     let pkg = get_package_table(state)?;
 
     // Get package.path.
@@ -398,7 +403,7 @@ fn loader_lua(state: &mut LuaState) -> LuaResult<u32> {
 /// Reference: `loader_C` in `loadlib.c`.
 #[cfg(not(feature = "dynmod"))]
 fn loader_c(state: &mut LuaState) -> LuaResult<u32> {
-    let name = check_string(state, "loader_c", 0)?;
+    let name = check_string(state, 0)?;
     let pkg = get_package_table(state)?;
 
     let cpath_val = get_field(state, pkg, "cpath");
@@ -428,7 +433,7 @@ fn loader_c(state: &mut LuaState) -> LuaResult<u32> {
 
 #[cfg(feature = "dynmod")]
 fn loader_c(state: &mut LuaState) -> LuaResult<u32> {
-    let name = check_string(state, "loader_c", 0)?;
+    let name = check_string(state, 0)?;
     let pkg = get_package_table(state)?;
 
     let cpath_val = get_field(state, pkg, "cpath");
@@ -462,7 +467,7 @@ fn loader_c(state: &mut LuaState) -> LuaResult<u32> {
 /// `package.cpath`. Matches PUC-Rio's `loader_Croot` in `loadlib.c`.
 #[cfg(not(feature = "dynmod"))]
 fn loader_croot(state: &mut LuaState) -> LuaResult<u32> {
-    let name = check_string(state, "loader_croot", 0)?;
+    let name = check_string(state, 0)?;
 
     let Some(dot_pos) = name.find('.') else {
         return Ok(0);
@@ -497,7 +502,7 @@ fn loader_croot(state: &mut LuaState) -> LuaResult<u32> {
 
 #[cfg(feature = "dynmod")]
 fn loader_croot(state: &mut LuaState) -> LuaResult<u32> {
-    let name = check_string(state, "loader_croot", 0)?;
+    let name = check_string(state, 0)?;
 
     let Some(dot_pos) = name.find('.') else {
         return Ok(0);
@@ -540,28 +545,12 @@ fn loader_croot(state: &mut LuaState) -> LuaResult<u32> {
 ///
 /// Reference: `ll_require` in `loadlib.c`.
 pub fn ll_require(state: &mut LuaState) -> LuaResult<u32> {
-    let name = check_string(state, "require", 0)?;
+    let name = check_string(state, 0)?;
     let pkg = get_package_table(state)?;
+    let loaded = loaded_table(state)?;
 
-    // 1. Get package.loaded table.
-    let loaded_val = get_field(state, pkg, "loaded");
-    let Val::Table(loaded) = loaded_val else {
-        return Err(simple_error("'package.loaded' must be a table".to_string()));
-    };
-
-    // 2. Check if already loaded.
-    let name_key = state.gc.intern_string(name.as_bytes());
-    let cached = {
-        let loaded_t = state
-            .gc
-            .tables
-            .get(loaded)
-            .ok_or_else(|| simple_error("package.loaded table not found".into()))?;
-        loaded_t.get_str(name_key, &state.gc.string_arena)
-    };
-
+    let cached = get_field(state, loaded, &name);
     if cached.is_truthy() {
-        // Check for sentinel (circular require).
         if cached == Val::LightUserdata(SENTINEL) {
             return Err(simple_error(format!(
                 "loop or previous error loading module '{name}'"
@@ -571,135 +560,68 @@ pub fn ll_require(state: &mut LuaState) -> LuaResult<u32> {
         return Ok(1);
     }
 
-    // 3. Get loaders table.
-    let loaders_val = get_field(state, pkg, "loaders");
-    let Val::Table(loaders) = loaders_val else {
-        return Err(simple_error(
-            "'package.loaders' must be a table".to_string(),
-        ));
+    let Val::Table(loaders) = get_field(state, pkg, "loaders") else {
+        return Err(simple_error("'package.loaders' must be a table".into()));
     };
 
-    // 4. Set sentinel in package.loaded[name].
-    {
-        let name_key = state.gc.intern_string(name.as_bytes());
-        let loaded_t = state
+    // Try each loader; strings (and numbers) they return are messages.
+    let mut error_msg = Vec::new();
+    let mut i = 1;
+    let loader = loop {
+        let loader_val = state
             .gc
             .tables
-            .get_mut(loaded)
-            .ok_or_else(|| simple_error("package.loaded table not found".into()))?;
-        loaded_t.raw_set(
-            Val::Str(name_key),
-            Val::LightUserdata(SENTINEL),
-            &state.gc.string_arena,
-        )?;
-    }
-
-    // 5. Iterate loaders.
-    let mut error_msg = String::new();
-    let found_loader;
-    let mut i = 1;
-
-    loop {
-        let loader_val = {
-            let loaders_t = state
-                .gc
-                .tables
-                .get(loaders)
-                .ok_or_else(|| simple_error("package.loaders table not found".into()))?;
-            loaders_t.get(Val::Num(f64::from(i)), &state.gc.string_arena)
-        };
-
+            .get(loaders)
+            .ok_or_else(|| simple_error("package.loaders table not found".into()))?
+            .get(Val::Num(f64::from(i)), &state.gc.string_arena);
         if loader_val.is_nil() {
-            // No more loaders.
-            // Clear sentinel before raising error.
-            let name_key = state.gc.intern_string(name.as_bytes());
-            let loaded_t = state
-                .gc
-                .tables
-                .get_mut(loaded)
-                .ok_or_else(|| simple_error("package.loaded table not found".into()))?;
-            loaded_t.raw_set(Val::Str(name_key), Val::Nil, &state.gc.string_arena)?;
             return Err(simple_error(format!(
-                "module '{name}' not found:{error_msg}"
+                "module '{name}' not found:{}",
+                String::from_utf8_lossy(&error_msg)
             )));
         }
-
-        // Call the loader with the module name.
-        let call_base = state.top;
-        state.ensure_stack(call_base + 3);
-        state.stack_set(call_base, loader_val);
-        let name_str = state.gc.intern_string(name.as_bytes());
-        state.stack_set(call_base + 1, Val::Str(name_str));
-        state.top = call_base + 2;
-
-        state.call_function(call_base, 1)?;
-
-        let result = state.stack_get(call_base);
-        state.top = call_base;
-
-        if let Val::Function(_) = result {
-            found_loader = result;
-            break;
-        } else if let Val::Str(r) = result {
-            // Accumulate error message.
-            if let Some(s) = state.gc.string_arena.get(r) {
-                error_msg.push_str(&String::from_utf8_lossy(s.data()));
+        let result = call_with_name(state, loader_val, &name)?;
+        match result {
+            Val::Function(_) => break result,
+            Val::Str(r) => {
+                if let Some(s) = state.gc.string_arena.get(r) {
+                    error_msg.extend_from_slice(s.data());
+                }
             }
+            v @ Val::Num(_) => error_msg.extend_from_slice(format!("{v}").as_bytes()),
+            _ => {}
         }
-        // Otherwise skip (PUC-Rio: lua_pop(L, 1)).
-
         i += 1;
-    }
+    };
 
-    // 6. Call the found loader with the module name.
+    // The sentinel marks the module as loading only once a loader is
+    // found, so a failed search can be retried.
+    set_field(state, loaded, &name, Val::LightUserdata(SENTINEL))?;
+    let module_result = call_with_name(state, loader, &name)?;
+    if !module_result.is_nil() {
+        set_field(state, loaded, &name, module_result)?;
+    }
+    let mut final_val = get_field(state, loaded, &name);
+    if final_val == Val::LightUserdata(SENTINEL) {
+        final_val = Val::Bool(true);
+        set_field(state, loaded, &name, final_val)?;
+    }
+    state.push(final_val);
+    Ok(1)
+}
+
+/// Calls `f(name)` and returns its first result.
+fn call_with_name(state: &mut LuaState, f: Val, name: &str) -> LuaResult<Val> {
     let call_base = state.top;
     state.ensure_stack(call_base + 3);
-    state.stack_set(call_base, found_loader);
+    state.stack_set(call_base, f);
     let name_str = state.gc.intern_string(name.as_bytes());
     state.stack_set(call_base + 1, Val::Str(name_str));
     state.top = call_base + 2;
-
     state.call_function(call_base, 1)?;
-
-    let module_result = state.stack_get(call_base);
+    let result = state.stack_get(call_base);
     state.top = call_base;
-
-    // 7. If non-nil return, set package.loaded[name] = result.
-    if !module_result.is_nil() {
-        let name_key = state.gc.intern_string(name.as_bytes());
-        let loaded_t = state
-            .gc
-            .tables
-            .get_mut(loaded)
-            .ok_or_else(|| simple_error("package.loaded table not found".into()))?;
-        loaded_t.raw_set(Val::Str(name_key), module_result, &state.gc.string_arena)?;
-    }
-
-    // 8. Read package.loaded[name] -- if still sentinel, set to true.
-    let name_key = state.gc.intern_string(name.as_bytes());
-    let final_val = {
-        let loaded_t = state
-            .gc
-            .tables
-            .get(loaded)
-            .ok_or_else(|| simple_error("package.loaded table not found".into()))?;
-        loaded_t.get_str(name_key, &state.gc.string_arena)
-    };
-
-    if final_val == Val::LightUserdata(SENTINEL) {
-        let name_key = state.gc.intern_string(name.as_bytes());
-        let loaded_t = state
-            .gc
-            .tables
-            .get_mut(loaded)
-            .ok_or_else(|| simple_error("package.loaded table not found".into()))?;
-        loaded_t.raw_set(Val::Str(name_key), Val::Bool(true), &state.gc.string_arena)?;
-        state.push(Val::Bool(true));
-    } else {
-        state.push(final_val);
-    }
-
-    Ok(1)
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -714,102 +636,48 @@ pub fn ll_require(state: &mut LuaState) -> LuaResult<u32> {
 ///
 /// Reference: `ll_module` in `loadlib.c`.
 pub fn ll_module(state: &mut LuaState) -> LuaResult<u32> {
-    if nargs(state) < 1 {
-        return Err(bad_argument("module", 1, "string expected"));
-    }
-    let name = check_string(state, "module", 0)?;
-    let pkg = get_package_table(state)?;
+    let name = check_string(state, 0)?;
+    let loaded = loaded_table(state)?;
 
-    // Get package.loaded table.
-    let loaded_val = get_field(state, pkg, "loaded");
-    let Val::Table(loaded) = loaded_val else {
-        return Err(simple_error("'package.loaded' must be a table".to_string()));
-    };
-
-    // Check if module is already in package.loaded.
-    let name_key = state.gc.intern_string(name.as_bytes());
-    let existing = {
-        let loaded_t = state
-            .gc
-            .tables
-            .get(loaded)
-            .ok_or_else(|| simple_error("package.loaded table not found".into()))?;
-        loaded_t.get_str(name_key, &state.gc.string_arena)
-    };
-
-    let module_table = if let Val::Table(t) = existing {
+    let module_table = if let Val::Table(t) = get_field(state, loaded, &name) {
         t
     } else {
-        // Create the module table in the global namespace.
         let t = find_or_create_table(state, state.global, &name)?;
-        // Store in package.loaded.
-        let name_key = state.gc.intern_string(name.as_bytes());
-        let loaded_t = state
-            .gc
-            .tables
-            .get_mut(loaded)
-            .ok_or_else(|| simple_error("package.loaded table not found".into()))?;
-        loaded_t.raw_set(Val::Str(name_key), Val::Table(t), &state.gc.string_arena)?;
+        set_field(state, loaded, &name, Val::Table(t))?;
         t
     };
 
-    // Check if the table already has _NAME (already initialized).
-    let has_name = {
-        let name_key = state.gc.intern_string(b"_NAME");
-        let mt = state
-            .gc
-            .tables
-            .get(module_table)
-            .ok_or_else(|| simple_error("module table not found".into()))?;
-        !mt.get_str(name_key, &state.gc.string_arena).is_nil()
-    };
-
-    if !has_name {
-        // Initialize _M, _NAME, _PACKAGE.
+    // `modinit` unless the table is an initialized module.
+    if get_field(state, module_table, "_NAME").is_nil() {
         set_field(state, module_table, "_M", Val::Table(module_table))?;
         let name_str = state.gc.intern_string(name.as_bytes());
         set_field(state, module_table, "_NAME", Val::Str(name_str))?;
-
-        // _PACKAGE: everything up to and including the last dot,
-        // or empty string if no dot.
-        let package_name = if let Some(dot_pos) = name.rfind('.') {
-            &name[..=dot_pos]
-        } else {
-            ""
-        };
+        let package_name = name.rfind('.').map_or("", |dot| &name[..=dot]);
         let pkg_str = state.gc.intern_string(package_name.as_bytes());
         set_field(state, module_table, "_PACKAGE", Val::Str(pkg_str))?;
     }
 
-    // Set as calling function's environment.
-    // Walk call stack back to find the Lua closure that called module().
+    // `setfenv`: the environment of the calling function (level 1), which
+    // may itself be a native function such as `pcall`.
     if state.ci > 0 {
-        let caller_ci = state.ci - 1;
-        let func_idx = state.call_stack[caller_ci].func;
-        let func_val = state.stack_get(func_idx);
-        if let Val::Function(closure_ref) = func_val
-            && let Some(Closure::Lua(lua_cl)) = state.gc.closures.get_mut(closure_ref)
-        {
-            lua_cl.env = module_table;
+        let func_val = state.stack_get(state.call_stack[state.ci - 1].func);
+        if let Val::Function(closure_ref) = func_val {
+            state.gc.set_closure_env(closure_ref, module_table);
         }
     }
 
-    // Call option functions (extra args after name) with module table.
+    // `dooptions`: call every extra argument with the module.
     let n = nargs(state);
     for i in 1..n {
-        let opt_fn = arg(state, i);
-        if let Val::Function(_) = opt_fn {
-            let call_base = state.top;
-            state.ensure_stack(call_base + 3);
-            state.stack_set(call_base, opt_fn);
-            state.stack_set(call_base + 1, Val::Table(module_table));
-            state.top = call_base + 2;
-
-            state.call_function(call_base, 0)?;
-            state.top = call_base;
-        }
+        let opt = arg(state, i);
+        let call_base = state.top;
+        state.ensure_stack(call_base + 3);
+        state.stack_set(call_base, opt);
+        state.stack_set(call_base + 1, Val::Table(module_table));
+        state.top = call_base + 2;
+        state.call_function(call_base, 0)?;
+        state.top = call_base;
     }
-
     Ok(0)
 }
 
@@ -823,53 +691,18 @@ pub fn ll_module(state: &mut LuaState) -> LuaResult<u32> {
 /// inside the module.
 ///
 /// Reference: `ll_seeall` in `loadlib.c`.
-pub fn ll_seeall(state: &mut LuaState) -> LuaResult<u32> {
-    if nargs(state) < 1 {
-        return Err(bad_argument("package.seeall", 1, "table expected"));
-    }
-    let table_val = arg(state, 0);
-    let Val::Table(table_ref) = table_val else {
-        return Err(bad_argument("package.seeall", 1, "table expected"));
-    };
-
-    // Get or create metatable for the module table.
-    let mt = {
-        let t = state
-            .gc
-            .tables
-            .get(table_ref)
-            .ok_or_else(|| simple_error("package.seeall: table not found".into()))?;
-        t.metatable()
-    };
-
-    let mt_ref = if let Some(mt) = mt {
+pub(crate) fn ll_seeall<'s>(cx: &mut Scope<'s>) -> LuaResult<Rets<'s>> {
+    let module: TableRef<'_> = cx.arg(1)?;
+    let mt = if let Some(mt) = module.metatable(cx)? {
         mt
     } else {
-        let mt = state.gc.alloc_table(Table::new());
-        let t = state
-            .gc
-            .tables
-            .get_mut(table_ref)
-            .ok_or_else(|| simple_error("package.seeall: table not found".into()))?;
-        t.set_metatable(Some(mt));
+        let mt = cx.create_table_with(0, 1);
+        module.set_metatable(cx, Some(mt))?;
         mt
     };
-
-    // Set __index = _G.
-    let index_key = state.gc.intern_string(b"__index");
-    let global = state.global;
-    let mt_table = state
-        .gc
-        .tables
-        .get_mut(mt_ref)
-        .ok_or_else(|| simple_error("package.seeall: metatable not found".into()))?;
-    mt_table.raw_set(
-        Val::Str(index_key),
-        Val::Table(global),
-        &state.gc.string_arena,
-    )?;
-
-    Ok(0)
+    let globals = cx.globals();
+    mt.set(cx, "__index", globals)?;
+    Ok(Rets::none())
 }
 
 // ---------------------------------------------------------------------------
@@ -884,21 +717,19 @@ pub fn ll_seeall(state: &mut LuaState) -> LuaResult<u32> {
 ///
 /// Reference: `ll_loadlib` in `loadlib.c`.
 #[cfg(not(feature = "dynmod"))]
-pub fn ll_loadlib(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Nil);
-    let msg = state
-        .gc
-        .intern_string(b"dynamic libraries not enabled; check your Lua installation");
-    state.push(Val::Str(msg));
-    let absent = state.gc.intern_string(b"absent");
-    state.push(Val::Str(absent));
-    Ok(3)
+pub(crate) fn ll_loadlib<'s>(cx: &mut Scope<'s>) -> LuaResult<Rets<'s>> {
+    let (_path, _init): (LuaStr<'_>, LuaStr<'_>) = cx.args()?;
+    Ok(cx.ret((
+        Option::<bool>::None,
+        "dynamic libraries not enabled; check your Lua installation",
+        "absent",
+    )))
 }
 
 #[cfg(feature = "dynmod")]
 pub fn ll_loadlib(state: &mut LuaState) -> LuaResult<u32> {
-    let path = check_string(state, "loadlib", 0)?;
-    let funcname = check_string(state, "loadlib", 1)?;
+    let path = check_string(state, 0)?;
+    let funcname = check_string(state, 1)?;
 
     // Special case: if funcname is "*", just check if library can be loaded.
     if funcname == "*" {
@@ -1086,13 +917,11 @@ fn make_module_wrapper(
 
         let entry: crate::dynmod::RiluaModuleEntry = unsafe { std::mem::transmute(ptr) };
 
-        match crate::dynmod::call_entry_point(entry, state) {
-            Ok(n) => Ok(n as u32),
-            Err(msg) => Err(simple_error(msg)),
-        }
+        crate::dynmod::call_entry_point(entry, state)
     };
 
     let closure = Closure::Rust(RustClosure {
+        native: None,
         func: wrapper,
         upvalues: vec![ptr_val],
         name: "dynmod_entry".to_string(),
@@ -1138,6 +967,7 @@ fn register_table_fn_with_upvalues(
     upvalues: Vec<Val>,
 ) -> LuaResult<()> {
     let closure = Closure::Rust(RustClosure {
+        native: None,
         func,
         upvalues,
         name: name.to_string(),
@@ -1189,8 +1019,17 @@ pub fn open_package_lib(state: &mut LuaState) -> LuaResult<()> {
     create_loadlib_metatable(state)?;
 
     // Register simple functions (no upvalue needed).
-    super::register_table_fn(state, pkg_table, "loadlib", ll_loadlib)?;
-    super::register_table_fn(state, pkg_table, "seeall", ll_seeall)?;
+    #[cfg(not(feature = "dynmod"))]
+    let loadlib = crate::native!(ll_loadlib).entry();
+    #[cfg(feature = "dynmod")]
+    let loadlib: crate::vm::closure::RustFn = ll_loadlib;
+    super::register_table_fn(state, pkg_table, "loadlib", loadlib)?;
+    super::register_table_fn(
+        state,
+        pkg_table,
+        "seeall",
+        crate::native!(ll_seeall).entry(),
+    )?;
 
     // Create loaders table with 4 loader closures, each with pkg_table upvalue.
     let loaders_table = state.gc.alloc_table(Table::new());
@@ -1203,6 +1042,7 @@ pub fn open_package_lib(state: &mut LuaState) -> LuaResult<()> {
 
     for (i, &(name, func)) in loader_fns.iter().enumerate() {
         let closure = Closure::Rust(RustClosure {
+            native: None,
             func,
             upvalues: vec![pkg_val],
             name: name.to_string(),
