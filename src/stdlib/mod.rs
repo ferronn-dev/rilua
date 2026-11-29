@@ -187,15 +187,60 @@ fn open_base_lib(state: &mut LuaState) -> LuaResult<()> {
 /// Follows PUC-Rio's `luaopen_table` pattern from `ltablib.c`.
 fn open_table_lib(state: &mut LuaState) -> LuaResult<()> {
     let table_table = state.gc.alloc_table(Table::new());
-    register_table_fn(state, table_table, "concat", table::tab_concat)?;
-    register_table_fn(state, table_table, "foreach", table::tab_foreach)?;
-    register_table_fn(state, table_table, "foreachi", table::tab_foreachi)?;
-    register_table_fn(state, table_table, "getn", table::tab_getn)?;
-    register_table_fn(state, table_table, "insert", table::tab_insert)?;
-    register_table_fn(state, table_table, "maxn", table::tab_maxn)?;
-    register_table_fn(state, table_table, "remove", table::tab_remove)?;
-    register_table_fn(state, table_table, "setn", table::tab_setn)?;
-    register_table_fn(state, table_table, "sort", table::tab_sort)?;
+    register_table_fn(
+        state,
+        table_table,
+        "concat",
+        crate::native!(table::tab_concat).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "foreach",
+        crate::native!(table::tab_foreach).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "foreachi",
+        crate::native!(table::tab_foreachi).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "getn",
+        crate::native!(table::tab_getn).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "insert",
+        crate::native!(table::tab_insert).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "maxn",
+        crate::native!(table::tab_maxn).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "remove",
+        crate::native!(table::tab_remove).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "setn",
+        crate::native!(table::tab_setn).entry(),
+    )?;
+    register_table_fn(
+        state,
+        table_table,
+        "sort",
+        crate::native!(table::tab_sort).entry(),
+    )?;
     register_global_val(state, "table", Val::Table(table_table))?;
     Ok(())
 }

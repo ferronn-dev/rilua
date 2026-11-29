@@ -264,15 +264,7 @@ fn arith_error(
 
 /// Type error for comparison (no variable names — PUC-Rio doesn't use them).
 fn compare_error(proto: &Proto, pc: usize, left: Val, right: Val) -> LuaError {
-    let message = if left.type_name() == right.type_name() {
-        format!("attempt to compare two {} values", left.type_name())
-    } else {
-        format!(
-            "attempt to compare {} with {}",
-            left.type_name(),
-            right.type_name()
-        )
-    };
+    let message = crate::vm::value::order_error_message(left, right);
     runtime_error(proto, pc, &message)
 }
 

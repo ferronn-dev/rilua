@@ -871,6 +871,57 @@ impl Table<'_> {
     }
 }
 
+// Crate-internal raw access for library loops. These do not root what
+// they return: callers either write the value straight back, pass it as
+// a call argument (rooted by the callee's frame), or root it themselves.
+impl Table<'_> {
+    /// `lua_rawgeti`, unrooted.
+    #[inline]
+    pub(crate) fn raw_geti(self, cx: &Scope<'_>, i: i64) -> Val {
+        cx.state
+            .gc
+            .tables
+            .get(self.r)
+            .map_or(Val::Nil, |t| t.get_int(i))
+    }
+
+    /// `lua_rawseti`, with memory accounting and the barrier.
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn raw_seti(self, cx: &mut Scope<'_>, i: i64, v: Val) -> LuaResult<()> {
+        raw_set(cx.state, self.r, Val::Num(i as f64), v)
+    }
+
+    /// `lua_next`, unrooted.
+    #[inline]
+    pub(crate) fn next_raw(self, cx: &Scope<'_>, key: Val) -> LuaResult<Option<(Val, Val)>> {
+        let gc = &cx.state.gc;
+        gc.tables
+            .get(self.r)
+            .ok_or_else(|| collected("table"))?
+            .next(key, &gc.string_arena)
+    }
+}
+
+/// Passes a raw value through unchanged (internal: it is not rooted).
+#[doc(hidden)]
+impl<'s> IntoValue<'s> for Val {
+    #[inline]
+    fn into_val(self, _cx: &mut Scope<'s>) -> Val {
+        self
+    }
+}
+
+/// Reads a raw value without rooting it (internal: hold it only until the
+/// next allocation or call).
+#[doc(hidden)]
+impl<'s> FromValue<'s> for Val {
+    #[inline]
+    fn from_value(_cx: &mut Scope<'s>, v: Val) -> LuaResult<Self> {
+        Ok(v)
+    }
+}
+
 /// Raw set with memory accounting and the backward barrier.
 fn raw_set(state: &mut LuaState, r: GcRef<TableObj>, key: Val, value: Val) -> LuaResult<()> {
     let gc = &mut state.gc;

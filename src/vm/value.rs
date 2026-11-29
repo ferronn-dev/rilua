@@ -317,6 +317,18 @@ impl fmt::Debug for Val {
     }
 }
 
+/// The message of a failed order comparison, as `luaG_ordererror` builds
+/// it. PUC-Rio decides "same type" by comparing only the third letter of
+/// the two type names, so a string and a thread count as one type.
+pub(crate) fn order_error_message(a: Val, b: Val) -> String {
+    let (t1, t2) = (a.type_name(), b.type_name());
+    if t1.as_bytes().get(2) == t2.as_bytes().get(2) {
+        format!("attempt to compare two {t1} values")
+    } else {
+        format!("attempt to compare {t1} with {t2}")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Display (Lua's tostring semantics)
 // ---------------------------------------------------------------------------

@@ -1144,11 +1144,7 @@ impl LuaState {
     #[allow(clippy::unused_self)]
     fn compare_error(&self, a: Val, b: Val) -> crate::error::LuaError {
         crate::error::LuaError::Runtime(crate::error::RuntimeError {
-            message: format!(
-                "attempt to compare {} with {}",
-                a.type_name(),
-                b.type_name()
-            ),
+            message: super::value::order_error_message(a, b),
             level: 0,
             traceback: vec![],
         })
