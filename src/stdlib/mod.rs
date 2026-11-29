@@ -525,20 +525,90 @@ fn open_os_lib(state: &mut LuaState) -> LuaResult<()> {
 fn open_string_lib(state: &mut LuaState) -> LuaResult<()> {
     // Create the string library table and populate it with functions.
     let string_table = state.gc.alloc_table(Table::new());
-    register_table_fn(state, string_table, "len", string::str_len)?;
-    register_table_fn(state, string_table, "byte", string::str_byte)?;
-    register_table_fn(state, string_table, "char", string::str_char)?;
-    register_table_fn(state, string_table, "sub", string::str_sub)?;
-    register_table_fn(state, string_table, "rep", string::str_rep)?;
-    register_table_fn(state, string_table, "reverse", string::str_reverse)?;
-    register_table_fn(state, string_table, "lower", string::str_lower)?;
-    register_table_fn(state, string_table, "upper", string::str_upper)?;
-    register_table_fn(state, string_table, "format", string::str_format)?;
-    register_table_fn(state, string_table, "find", string::str_find)?;
-    register_table_fn(state, string_table, "match", string::str_match)?;
-    register_table_fn(state, string_table, "gmatch", string::str_gmatch)?;
-    register_table_fn(state, string_table, "gsub", string::str_gsub)?;
-    register_table_fn(state, string_table, "dump", string::str_dump)?;
+    register_table_fn(
+        state,
+        string_table,
+        "len",
+        crate::native!(string::str_len).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "byte",
+        crate::native!(string::str_byte).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "char",
+        crate::native!(string::str_char).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "sub",
+        crate::native!(string::str_sub).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "rep",
+        crate::native!(string::str_rep).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "reverse",
+        crate::native!(string::str_reverse).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "lower",
+        crate::native!(string::str_lower).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "upper",
+        crate::native!(string::str_upper).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "format",
+        crate::native!(string::str_format).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "find",
+        crate::native!(string::str_find).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "match",
+        crate::native!(string::str_match).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "gmatch",
+        crate::native!(string::str_gmatch).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "gsub",
+        crate::native!(string::str_gsub).entry(),
+    )?;
+    register_table_fn(
+        state,
+        string_table,
+        "dump",
+        crate::native!(string::str_dump).entry(),
+    )?;
     // LUA_COMPAT_GFIND: string.gfind = string.gmatch (same closure object).
     // PUC-Rio copies the value via lua_getfield/lua_setfield so gfind == gmatch.
     let gmatch_key = state.gc.intern_string(b"gmatch");

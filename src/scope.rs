@@ -367,6 +367,13 @@ impl<'s> Scope<'s> {
         }
     }
 
+    /// Pushes one result value (crate-internal: combine with
+    /// [`Rets::pushed`] to return a count built in a loop).
+    #[inline]
+    pub(crate) fn push_raw(&mut self, v: Val) {
+        self.state.push(v);
+    }
+
     /// Raw value of argument `n` (1-based), or `None` if absent.
     #[inline]
     fn arg_val(&self, n: usize) -> Option<Val> {
@@ -617,6 +624,11 @@ pub struct Rets<'s> {
 }
 
 impl Rets<'_> {
+    /// `n` results the caller already pushed with [`Scope::push_raw`].
+    pub(crate) const fn pushed(n: u32) -> Self {
+        Self { n, _s: PhantomData }
+    }
+
     /// No results.
     pub fn none() -> Self {
         Self {

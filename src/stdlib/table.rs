@@ -4,8 +4,9 @@
 //! C code statement by statement, so argument checks happen in the same
 //! order and integers go through C `int` (`luaL_checkint`).
 
-// Native functions share one signature, fallible or not.
-#![allow(clippy::unnecessary_wraps)]
+// Native functions share one signature, fallible or not; variable names
+// follow `ltablib.c` (t, n, l, u, i, j).
+#![allow(clippy::unnecessary_wraps, clippy::many_single_char_names)]
 
 use crate::error::{LuaError, LuaResult, RuntimeError};
 use crate::scope::{Function, Rets, Scope, Table, Value};
