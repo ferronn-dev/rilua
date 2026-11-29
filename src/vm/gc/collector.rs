@@ -1201,6 +1201,74 @@ impl Gc {
     }
 
     // -----------------------------------------------------------------------
+    // Barrier-applying mutators
+    // -----------------------------------------------------------------------
+
+    /// Sets a closure's environment table, applying the forward barrier.
+    ///
+    /// For Rust closures this sets the per-closure `env`. Returns `false`
+    /// if the closure has been collected.
+    ///
+    /// Reference: `lua_setfenv` in `lapi.c` (`luaC_objbarrier`).
+    pub fn set_closure_env(&mut self, r: GcRef<Closure>, env: GcRef<Table>) -> bool {
+        let Some(cl) = self.closures.get_mut(r) else {
+            return false;
+        };
+        match cl {
+            Closure::Lua(lc) => lc.env = env,
+            Closure::Rust(rc) => rc.env = Some(env),
+        }
+        if let Some(color) = self.closures.color(r) {
+            self.barrier_forward_val(color, Val::Table(env));
+        }
+        true
+    }
+
+    /// Sets a userdata's metatable, applying the forward barrier.
+    ///
+    /// Returns `false` if the userdata has been collected.
+    ///
+    /// Reference: `lua_setmetatable` in `lapi.c` (`luaC_objbarrier`).
+    pub fn set_userdata_metatable(&mut self, r: GcRef<Userdata>, mt: Option<GcRef<Table>>) -> bool {
+        let Some(ud) = self.userdata.get_mut(r) else {
+            return false;
+        };
+        ud.set_metatable(mt);
+        if let (Some(color), Some(mt)) = (self.userdata.color(r), mt) {
+            self.barrier_forward_val(color, Val::Table(mt));
+        }
+        true
+    }
+
+    /// Sets a userdata's environment table, applying the forward barrier.
+    ///
+    /// Returns `false` if the userdata has been collected.
+    pub fn set_userdata_env(&mut self, r: GcRef<Userdata>, env: GcRef<Table>) -> bool {
+        let Some(ud) = self.userdata.get_mut(r) else {
+            return false;
+        };
+        ud.set_env(Some(env));
+        if let Some(color) = self.userdata.color(r) {
+            self.barrier_forward_val(color, Val::Table(env));
+        }
+        true
+    }
+
+    /// Sets a table's metatable, applying the backward barrier.
+    ///
+    /// Returns `false` if the table has been collected.
+    ///
+    /// Reference: `lua_setmetatable` in `lapi.c` (`luaC_objbarriert`).
+    pub fn set_table_metatable(&mut self, r: GcRef<Table>, mt: Option<GcRef<Table>>) -> bool {
+        let Some(t) = self.tables.get_mut(r) else {
+            return false;
+        };
+        t.set_metatable(mt);
+        self.barrier_back(r);
+        true
+    }
+
+    // -----------------------------------------------------------------------
     // Memory tracking
     // -----------------------------------------------------------------------
 
@@ -1638,6 +1706,10 @@ impl LuaState {
     /// `Gc::atomic()` so the main thread's current stack values are
     /// marked before the final propagation.
     fn traverse_main_thread_for_atomic(&mut self) {
+        // The running thread's globals can be replaced during propagation
+        // (`setfenv(0, t)`); PUC-Rio re-marks them via `markobject(g, L)`.
+        let global = self.global;
+        self.gc.mark_table(global);
         let top = self.top;
         for i in 0..top {
             let val = self.stack[i];

@@ -433,20 +433,14 @@ pub fn db_setmetatable(state: &mut LuaState) -> LuaResult<u32> {
 
     match obj {
         Val::Table(r) => {
-            let t = state
-                .gc
-                .tables
-                .get_mut(r)
-                .ok_or_else(|| simple_error("table not found".into()))?;
-            t.set_metatable(mt_ref);
+            if !state.gc.set_table_metatable(r, mt_ref) {
+                return Err(simple_error("table not found".into()));
+            }
         }
         Val::Userdata(r) => {
-            let ud = state
-                .gc
-                .userdata
-                .get_mut(r)
-                .ok_or_else(|| simple_error("userdata not found".into()))?;
-            ud.set_metatable(mt_ref);
+            if !state.gc.set_userdata_metatable(r, mt_ref) {
+                return Err(simple_error("userdata not found".into()));
+            }
         }
         _ => {
             let tag = crate::vm::metatable::type_tag(obj);
@@ -508,19 +502,18 @@ pub fn db_setfenv(state: &mut LuaState) -> LuaResult<u32> {
 
     match obj {
         Val::Function(r) => {
-            let cl = state.gc.closures.get_mut(r).ok_or_else(|| {
-                simple_error("'setfenv' cannot change environment of given object".into())
-            })?;
-            match cl {
-                Closure::Lua(lcl) => lcl.env = new_env,
-                Closure::Rust(rcl) => rcl.env = Some(new_env),
+            if !state.gc.set_closure_env(r, new_env) {
+                return Err(simple_error(
+                    "'setfenv' cannot change environment of given object".into(),
+                ));
             }
         }
         Val::Userdata(r) => {
-            let ud = state.gc.userdata.get_mut(r).ok_or_else(|| {
-                simple_error("'setfenv' cannot change environment of given object".into())
-            })?;
-            ud.set_env(Some(new_env));
+            if !state.gc.set_userdata_env(r, new_env) {
+                return Err(simple_error(
+                    "'setfenv' cannot change environment of given object".into(),
+                ));
+            }
         }
         Val::Thread(r) => {
             // For the active thread, set state.global directly.
