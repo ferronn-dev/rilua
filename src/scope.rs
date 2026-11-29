@@ -1298,6 +1298,22 @@ impl<'s> FromValue<'s> for Value<'s> {
     }
 }
 
+/// `lua_number2integer`: a C cast from `double` to `lua_Integer`.
+///
+/// Out-of-range and NaN values are undefined behavior in C; on x86-64,
+/// where the reference interpreter runs, the conversion yields
+/// `i64::MIN`. Rust's `as` would saturate instead. (NaN fails the
+/// range check too.)
+#[inline]
+pub(crate) fn lua_integer(n: f64) -> i64 {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
+    if (-LIMIT..LIMIT).contains(&n) {
+        n as i64
+    } else {
+        i64::MIN
+    }
+}
+
 /// Number conversion with `lua_tonumber` coercion of numeric strings.
 #[inline]
 fn to_number(cx: &Scope<'_>, v: Val) -> Option<f64> {
@@ -1341,7 +1357,7 @@ macro_rules! from_value_int {
             fn from_value(cx: &mut Scope<'s>, v: Val) -> LuaResult<Self> {
                 // `lua_tointeger`: truncation toward zero.
                 to_number(cx, v)
-                    .map(|n| n as i64 as $t)
+                    .map(|n| lua_integer(n) as $t)
                     .ok_or_else(|| conversion_error("number", v))
             }
         }
@@ -1493,7 +1509,7 @@ macro_rules! from_arg_int {
             #[allow(trivial_numeric_casts)]
             fn from_arg(cx: &mut Scope<'s>, n: usize) -> LuaResult<Self> {
                 // `luaL_checkinteger`: truncation toward zero.
-                f64::from_arg(cx, n).map(|v| v as i64 as $t)
+                f64::from_arg(cx, n).map(|v| lua_integer(v) as $t)
             }
         }
     )*};
