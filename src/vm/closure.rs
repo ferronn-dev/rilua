@@ -159,6 +159,18 @@ impl Trace for Upvalue {
 /// Matches PUC-Rio's `lua_CFunction`.
 pub type RustFn = fn(&mut LuaState) -> LuaResult<u32>;
 
+/// A boxed native function that may capture Rust state.
+///
+/// Used by [`crate::scope`] for functions created from closures. Such a
+/// closure's `func` is a trampoline that looks this up and calls it, so
+/// the VM's call path is unchanged.
+#[cfg(not(feature = "send"))]
+pub type NativeFn = std::rc::Rc<dyn Fn(&mut LuaState) -> LuaResult<u32>>;
+
+/// A boxed native function that may capture Rust state (thread-safe variant).
+#[cfg(feature = "send")]
+pub type NativeFn = std::sync::Arc<dyn Fn(&mut LuaState) -> LuaResult<u32> + Send + Sync>;
+
 // ---------------------------------------------------------------------------
 // LuaClosure
 // ---------------------------------------------------------------------------
@@ -202,6 +214,9 @@ impl LuaClosure {
 pub struct RustClosure {
     /// The native function pointer.
     pub func: RustFn,
+    /// Boxed native function, called by `func` when it is the
+    /// `crate::scope` trampoline.
+    pub native: Option<NativeFn>,
     /// Inline upvalue storage (not shared between closures).
     pub upvalues: Vec<Val>,
     /// Function name for debug/error messages.
@@ -226,6 +241,7 @@ impl RustClosure {
     pub fn new(func: RustFn, name: &str) -> Self {
         Self {
             func,
+            native: None,
             upvalues: Vec::new(),
             name: name.to_string(),
             env: None,

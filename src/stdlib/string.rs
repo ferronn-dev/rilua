@@ -1593,6 +1593,7 @@ pub fn str_gmatch(state: &mut LuaState) -> LuaResult<u32> {
 
     // Store the source string and pattern as upvalues, plus the current position.
     let closure = crate::vm::closure::Closure::Rust(crate::vm::closure::RustClosure {
+        native: None,
         func: gmatch_aux,
         upvalues: vec![s_val, pat_val, Val::Num(0.0)],
         name: "gmatch_aux".to_string(),

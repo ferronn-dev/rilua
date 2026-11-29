@@ -893,6 +893,7 @@ pub fn f_setvbuf(state: &mut LuaState) -> LuaResult<u32> {
 /// Matches PUC-Rio's `aux_lines` in `liolib.c`.
 fn aux_lines(state: &mut LuaState, file_val: Val, toclose: bool) -> u32 {
     let closure = Closure::Rust(RustClosure {
+        native: None,
         func: io_readline,
         upvalues: vec![file_val, Val::Bool(toclose)],
         name: "(for generator)".to_string(),

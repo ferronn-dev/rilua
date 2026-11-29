@@ -1093,6 +1093,7 @@ fn make_module_wrapper(
     };
 
     let closure = Closure::Rust(RustClosure {
+        native: None,
         func: wrapper,
         upvalues: vec![ptr_val],
         name: "dynmod_entry".to_string(),
@@ -1138,6 +1139,7 @@ fn register_table_fn_with_upvalues(
     upvalues: Vec<Val>,
 ) -> LuaResult<()> {
     let closure = Closure::Rust(RustClosure {
+        native: None,
         func,
         upvalues,
         name: name.to_string(),
@@ -1203,6 +1205,7 @@ pub fn open_package_lib(state: &mut LuaState) -> LuaResult<()> {
 
     for (i, &(name, func)) in loader_fns.iter().enumerate() {
         let closure = Closure::Rust(RustClosure {
+            native: None,
             func,
             upvalues: vec![pkg_val],
             name: name.to_string(),

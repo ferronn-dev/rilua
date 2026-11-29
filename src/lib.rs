@@ -31,6 +31,7 @@ pub mod dynmod;
 pub mod error;
 pub mod handles;
 pub(crate) mod platform;
+pub mod scope;
 pub mod stdlib;
 pub mod vm;
 
@@ -203,6 +204,21 @@ impl Lua {
         })?;
         let name = format!("@{path}");
         self.exec_bytes(&source, &name)
+    }
+
+    // -----------------------------------------------------------------------
+    // Scoped handles
+    // -----------------------------------------------------------------------
+
+    /// Runs `f` with a [`scope::Scope`] over this state.
+    ///
+    /// Handles created inside are rooted until `f` returns. See
+    /// [`scope`] for the handle types and native functions.
+    pub fn scope<R>(
+        &mut self,
+        f: impl for<'s> FnOnce(&mut scope::Scope<'s>) -> LuaResult<R>,
+    ) -> LuaResult<R> {
+        scope::Scope::host(&mut self.state, f)
     }
 
     // -----------------------------------------------------------------------

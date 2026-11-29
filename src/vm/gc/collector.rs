@@ -182,6 +182,34 @@ pub const EST_USERDATA_SIZE: usize = 48;
 pub const EST_THREAD_SIZE: usize = 256;
 
 // ---------------------------------------------------------------------------
+// API roots: values held by Rust code through `crate::scope` handles
+// ---------------------------------------------------------------------------
+
+/// A value kept alive for as long as any [`ApiGlobalRef`] to it exists.
+///
+/// Backs `crate::scope::Global`. The GC holds only weak references, so
+/// dropping the last `Global` releases the root without touching the state.
+#[derive(Debug)]
+pub struct ApiGlobal {
+    /// The rooted value.
+    pub val: Val,
+}
+
+/// Owning reference to an [`ApiGlobal`].
+#[cfg(not(feature = "send"))]
+pub type ApiGlobalRef = std::rc::Rc<ApiGlobal>;
+/// Owning reference to an [`ApiGlobal`] (thread-safe variant).
+#[cfg(feature = "send")]
+pub type ApiGlobalRef = std::sync::Arc<ApiGlobal>;
+
+/// Weak reference held by the GC root list.
+#[cfg(not(feature = "send"))]
+pub type ApiGlobalWeak = std::rc::Weak<ApiGlobal>;
+/// Weak reference held by the GC root list (thread-safe variant).
+#[cfg(feature = "send")]
+pub type ApiGlobalWeak = std::sync::Weak<ApiGlobal>;
+
+// ---------------------------------------------------------------------------
 // GcState: collection pacing fields (stored in Gc)
 // ---------------------------------------------------------------------------
 
@@ -229,6 +257,12 @@ pub struct GcState {
     /// Peak memory usage (bytes). Tracks the maximum value of `total_bytes`
     /// over the lifetime of the state. Used by `T.totalmem()`.
     pub max_bytes: usize,
+    /// Values rooted by active `crate::scope::Scope`s. A scope truncates
+    /// this back to its starting length when it ends.
+    pub api_roots: Vec<Val>,
+    /// Values rooted by `crate::scope::Global` handles. Dead entries are
+    /// pruned during marking.
+    pub api_globals: Vec<ApiGlobalWeak>,
 }
 
 impl GcState {
@@ -256,6 +290,8 @@ impl GcState {
             ud_alloc_seq: 0,
             alloc_limit: usize::MAX,
             max_bytes: 0,
+            api_roots: Vec::new(),
+            api_globals: Vec::new(),
         }
     }
 
@@ -382,7 +418,7 @@ impl Gc {
         }
     }
 
-    /// Marks GC-internal roots: type metatables, tm_names.
+    /// Marks GC-internal roots: type metatables, tm_names, API roots.
     fn mark_gc_roots(&mut self) {
         for r in self.type_metatables.into_iter().flatten() {
             self.mark_table(r);
@@ -390,6 +426,29 @@ impl Gc {
         for r in self.tm_names.into_iter().flatten() {
             self.mark_string(r);
         }
+        self.mark_api_roots();
+    }
+
+    /// Marks values held by `crate::scope` handles (scope roots and live
+    /// globals), pruning globals whose last handle was dropped.
+    ///
+    /// Called at the start of a cycle and again in the atomic phase, since
+    /// handles created during propagation are not covered by a barrier.
+    fn mark_api_roots(&mut self) {
+        for i in 0..self.gc_state.api_roots.len() {
+            let val = self.gc_state.api_roots[i];
+            self.mark_value(val);
+        }
+        let mut globals = std::mem::take(&mut self.gc_state.api_globals);
+        globals.retain(|weak| {
+            weak.upgrade().is_some_and(|g| {
+                self.mark_value(g.val);
+                true
+            })
+        });
+        // Marking does not allocate, so no `Global` can be registered
+        // while the list is taken out.
+        self.gc_state.api_globals = globals;
     }
 
     // -----------------------------------------------------------------------
@@ -1706,6 +1765,7 @@ impl LuaState {
     /// `Gc::atomic()` so the main thread's current stack values are
     /// marked before the final propagation.
     fn traverse_main_thread_for_atomic(&mut self) {
+        self.gc.mark_api_roots();
         // The running thread's globals can be replaced during propagation
         // (`setfenv(0, t)`); PUC-Rio re-marks them via `markobject(g, L)`.
         let global = self.global;
